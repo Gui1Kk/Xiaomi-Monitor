@@ -1,4 +1,4 @@
-# Xiaomi Mesh Monitor
+# Xiaomi-Monitor — Xiaomi Mesh Monitor
 
 Aplicação desktop Windows, em Python/PySide6, para descoberta e monitoramento **somente leitura** de roteadores Xiaomi/MiWiFi em uma rede Mesh. O foco inicial é distinguir o gateway BE3600 de nós como o BE5000 e reunir evidência suficiente para investigar degradação térmica sem confundir temperatura alta com throttling confirmado.
 
