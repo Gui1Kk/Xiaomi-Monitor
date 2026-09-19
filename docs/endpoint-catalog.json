@@ -1,0 +1,283 @@
+{
+  "schemaVersion": 1,
+  "researchCutoff": "2026-09-18",
+  "scope": "Local MiWiFi HTTP API; no cloud; read-only monitoring",
+  "evidenceLevels": [
+    "confirmed",
+    "inference",
+    "uncertain"
+  ],
+  "sensitivityLevels": [
+    "low",
+    "moderate",
+    "high",
+    "critical"
+  ],
+  "endpoints": [
+    {
+      "id": "init-info-modern",
+      "purpose": "capability_discovery",
+      "method": "GET",
+      "pathTemplate": "/api/xqsystem/init_info",
+      "authenticated": false,
+      "sideEffect": "none_expected",
+      "sensitivity": "moderate",
+      "evidence": "confirmed",
+      "modelEvidence": [
+        "RD18"
+      ],
+      "redactKeys": [
+        "routerId",
+        "miioDid",
+        "id",
+        "sn",
+        "mac",
+        "imei"
+      ]
+    },
+    {
+      "id": "init-info-luci",
+      "purpose": "capability_discovery",
+      "method": "GET",
+      "pathTemplate": "/cgi-bin/luci/api/xqsystem/init_info",
+      "authenticated": false,
+      "sideEffect": "none_expected",
+      "sensitivity": "moderate",
+      "evidence": "confirmed",
+      "modelEvidence": [
+        "MiWiFi traditional; target revisions require runtime probe"
+      ],
+      "redactKeys": [
+        "routerId",
+        "miioDid",
+        "id",
+        "sn",
+        "mac",
+        "imei"
+      ]
+    },
+    {
+      "id": "login",
+      "purpose": "session_creation",
+      "method": "POST",
+      "pathTemplate": "/cgi-bin/luci/api/xqsystem/login",
+      "authenticated": false,
+      "sideEffect": "creates_session_only",
+      "sensitivity": "critical",
+      "evidence": "confirmed",
+      "modelEvidence": [
+        "RD18",
+        "MiWiFi traditional"
+      ],
+      "allowedFormKeys": [
+        "username",
+        "password",
+        "logtype",
+        "nonce"
+      ],
+      "neverLogKeys": [
+        "password",
+        "nonce",
+        "token",
+        "stok",
+        "cookie",
+        "set-cookie"
+      ]
+    },
+    {
+      "id": "status-main",
+      "purpose": "router_and_traffic_status",
+      "method": "GET",
+      "pathTemplate": "/cgi-bin/luci/;stok={stok}/api/misystem/status",
+      "authenticated": true,
+      "sideEffect": "none_expected",
+      "sensitivity": "high",
+      "evidence": "confirmed",
+      "modelEvidence": [
+        "RD18",
+        "MiWiFi traditional"
+      ],
+      "redactKeys": [
+        "stok",
+        "mac",
+        "ip",
+        "devname",
+        "hostname",
+        "sn"
+      ]
+    },
+    {
+      "id": "status-fallback",
+      "purpose": "router_and_traffic_status",
+      "method": "GET",
+      "pathTemplate": "/cgi-bin/luci/;stok={stok}/api/xqsystem/status",
+      "authenticated": true,
+      "sideEffect": "none_expected",
+      "sensitivity": "high",
+      "evidence": "confirmed",
+      "modelEvidence": [
+        "RD18 client fallback"
+      ],
+      "redactKeys": [
+        "stok",
+        "mac",
+        "ip",
+        "devname",
+        "hostname",
+        "sn"
+      ]
+    },
+    {
+      "id": "device-list-rd18",
+      "purpose": "client_inventory",
+      "method": "GET",
+      "pathTemplate": "/cgi-bin/luci/;stok={stok}/api/xqsystem/device_list",
+      "authenticated": true,
+      "sideEffect": "none_expected",
+      "sensitivity": "high",
+      "evidence": "confirmed",
+      "modelEvidence": [
+        "RD18 firmware 1.0.53"
+      ],
+      "redactKeys": [
+        "stok",
+        "mac",
+        "ip",
+        "name",
+        "devname",
+        "hostname"
+      ]
+    },
+    {
+      "id": "device-list-traditional",
+      "purpose": "client_inventory",
+      "method": "GET",
+      "pathTemplate": "/cgi-bin/luci/;stok={stok}/api/misystem/devicelist",
+      "authenticated": true,
+      "sideEffect": "none_expected",
+      "sensitivity": "high",
+      "evidence": "confirmed",
+      "modelEvidence": [
+        "MiWiFi traditional; RD15/RD16 require runtime probe"
+      ],
+      "optionalQueryKeys": [
+        "mlo"
+      ],
+      "redactKeys": [
+        "stok",
+        "mac",
+        "ip",
+        "name",
+        "devname",
+        "hostname"
+      ]
+    },
+    {
+      "id": "topology-traditional",
+      "purpose": "mesh_topology",
+      "method": "GET",
+      "pathTemplate": "/cgi-bin/luci/api/misystem/topo_graph",
+      "authenticated": false,
+      "sideEffect": "none_expected",
+      "sensitivity": "high",
+      "evidence": "confirmed",
+      "modelEvidence": [
+        "MiWiFi traditional; not directly confirmed on RD15/RD16/RD18"
+      ],
+      "redactKeys": [
+        "ssid",
+        "ip",
+        "name",
+        "locale",
+        "mac"
+      ]
+    },
+    {
+      "id": "topology-alternate",
+      "purpose": "mesh_topology",
+      "method": "GET",
+      "pathTemplate": "/cgi-bin/luci/;stok={stok}/api/xqnetwork/topo_graph",
+      "authenticated": true,
+      "sideEffect": "none_expected",
+      "sensitivity": "high",
+      "evidence": "inference",
+      "modelEvidence": [
+        "Confirmed on RD08 sample; target revisions require runtime probe"
+      ],
+      "redactKeys": [
+        "stok",
+        "ssid",
+        "ip",
+        "name",
+        "locale",
+        "mac"
+      ]
+    },
+    {
+      "id": "operation-mode",
+      "purpose": "operation_mode",
+      "method": "GET",
+      "pathTemplate": "/cgi-bin/luci/;stok={stok}/api/xqnetwork/mode",
+      "authenticated": true,
+      "sideEffect": "none_expected",
+      "sensitivity": "moderate",
+      "evidence": "confirmed",
+      "modelEvidence": [
+        "MiWiFi traditional; target revisions require runtime probe"
+      ],
+      "redactKeys": [
+        "stok"
+      ]
+    },
+    {
+      "id": "wan-info",
+      "purpose": "wan_status",
+      "method": "GET",
+      "pathTemplate": "/cgi-bin/luci/;stok={stok}/api/xqnetwork/wan_info",
+      "authenticated": true,
+      "sideEffect": "none_expected",
+      "sensitivity": "high",
+      "evidence": "confirmed",
+      "modelEvidence": [
+        "MiWiFi traditional; target revisions require runtime probe"
+      ],
+      "redactKeys": [
+        "stok",
+        "mac",
+        "ip",
+        "gateway",
+        "dns"
+      ]
+    }
+  ],
+  "sensitiveReadEndpointsNotEnabledByDefault": [
+    {
+      "method": "GET",
+      "pathSuffix": "/api/misystem/newstatus",
+      "reason": "Responses can include SSID and Wi-Fi password fields"
+    },
+    {
+      "method": "GET",
+      "pathSuffix": "/api/xqnetwork/wifi_detail_all",
+      "reason": "Responses can include Wi-Fi password fields"
+    }
+  ],
+  "forbiddenEndpointPatterns": [
+    "*/set_*",
+    "*/add_*",
+    "*/remove_*",
+    "*/scan_*",
+    "*/reboot",
+    "*/restart*",
+    "*/reset",
+    "*/upgrade_*",
+    "*/flash_*",
+    "*/shutdown"
+  ],
+  "notes": [
+    "HTTP status 200 is insufficient; require JSON, code == 0, and expected field types.",
+    "Do not follow redirects to a different host, scheme, or port.",
+    "A missing field is unavailable, not zero.",
+    "Never persist raw API responses."
+  ]
+}

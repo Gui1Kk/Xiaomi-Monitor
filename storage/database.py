@@ -1,0 +1,156 @@
+"""Bounded SQLite history and credential-safe exports."""
+
+from __future__ import annotations
+
+import csv
+import json
+import re
+import sqlite3
+import threading
+from collections.abc import Mapping
+from dataclasses import asdict, is_dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+_SENSITIVE_KEY = re.compile(
+    r"password|passwd|(?:^|_)pwd(?:$|_)|psk|credential|stok|token|cookie|secret|authorization|private.?key",
+    re.IGNORECASE,
+)
+_STOK_IN_TEXT = re.compile(r"(?i)([;/]stok=)[^/;?\s]+")
+
+
+def sanitize(value: Any) -> Any:
+    """Recursively remove credential material before persistence or export."""
+    if is_dataclass(value):
+        value = asdict(value)
+    if isinstance(value, Mapping):
+        return {
+            str(key): "[REDACTED]" if _SENSITIVE_KEY.search(str(key)) else sanitize(child)
+            for key, child in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [sanitize(child) for child in value]
+    if isinstance(value, str):
+        return _STOK_IN_TEXT.sub(r"\1[REDACTED]", value)
+    if isinstance(value, datetime):
+        return value.astimezone(UTC).isoformat()
+    if hasattr(value, "value") and isinstance(value.value, str):
+        return value.value
+    return value
+
+
+class HistoryStore:
+    def __init__(self, path: str | Path, *, retention_hours: int = 24 * 7) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.retention_hours = max(1, retention_hours)
+        # The Qt facade constructs the service on the GUI thread and serializes
+        # calls on one worker thread. SQLite therefore needs cross-thread access;
+        # the lock also keeps the class safe if close/export race in the future.
+        self._connection = sqlite3.connect(self.path, check_same_thread=False)
+        self._lock = threading.RLock()
+        self._connection.execute("PRAGMA journal_mode=WAL")
+        self._connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS snapshots (
+                id INTEGER PRIMARY KEY,
+                observed_at TEXT NOT NULL,
+                router_ip TEXT NOT NULL,
+                role TEXT NOT NULL,
+                online INTEGER NOT NULL,
+                metrics_json TEXT NOT NULL,
+                thermal_status TEXT NOT NULL,
+                errors_json TEXT NOT NULL
+            )
+            """
+        )
+        self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_snapshots_time_ip ON snapshots(observed_at, router_ip)"
+        )
+        self._connection.commit()
+
+    def record_snapshot(self, snapshot: Any, *, observed_at: datetime | None = None) -> None:
+        observed = (observed_at or datetime.now(UTC)).astimezone(UTC).isoformat()
+        safe_metrics = sanitize(dict(snapshot.metrics))
+        safe_errors = sanitize(list(snapshot.errors))
+        with self._lock:
+            self._connection.execute(
+                "INSERT INTO snapshots(observed_at,router_ip,role,online,metrics_json,thermal_status,errors_json) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (
+                    observed,
+                    snapshot.ip,
+                    snapshot.role.value,
+                    int(snapshot.online),
+                    json.dumps(safe_metrics, ensure_ascii=False, separators=(",", ":")),
+                    snapshot.thermal.status.value,
+                    json.dumps(safe_errors, ensure_ascii=False, separators=(",", ":")),
+                ),
+            )
+            self._connection.commit()
+            self.prune()
+
+    def prune(self, *, now: datetime | None = None) -> int:
+        cutoff = ((now or datetime.now(UTC)) - timedelta(hours=self.retention_hours)).isoformat()
+        with self._lock:
+            cursor = self._connection.execute("DELETE FROM snapshots WHERE observed_at < ?", (cutoff,))
+            self._connection.commit()
+            return cursor.rowcount
+
+    def rows(self, *, since: datetime | None = None) -> list[dict[str, Any]]:
+        query = (
+            "SELECT observed_at,router_ip,role,online,metrics_json,thermal_status,errors_json "
+            "FROM snapshots"
+        )
+        parameters: tuple[Any, ...] = ()
+        if since:
+            query += " WHERE observed_at >= ?"
+            parameters = (since.astimezone(UTC).isoformat(),)
+        query += " ORDER BY observed_at, router_ip"
+        with self._lock:
+            selected = list(self._connection.execute(query, parameters))
+        return [
+            {
+                "observed_at": observed,
+                "router_ip": ip,
+                "role": role,
+                "online": bool(online),
+                "metrics": json.loads(metrics),
+                "thermal_status": thermal,
+                "errors": json.loads(errors),
+            }
+            for observed, ip, role, online, metrics, thermal, errors in selected
+        ]
+
+    def export(self, path: str | Path, *, format: str = "json") -> Path:
+        destination = Path(path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        rows = sanitize(self.rows())
+        normalized = format.lower()
+        if normalized == "json":
+            destination.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+        elif normalized == "txt":
+            lines = [json.dumps(row, ensure_ascii=False, sort_keys=True) for row in rows]
+            destination.write_text("\n".join(lines), encoding="utf-8")
+        elif normalized == "csv":
+            metric_names = sorted(
+                {str(name) for row in rows for name in (row.get("metrics") or {})}
+            )
+            columns = ["observed_at", "router_ip", "role", "online", "thermal_status", *metric_names]
+            with destination.open("w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
+                writer.writeheader()
+                for row in rows:
+                    flat = {key: row.get(key) for key in columns[:5]}
+                    for name in metric_names:
+                        value = row.get("metrics", {}).get(name)
+                        flat[name] = json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value
+                    writer.writerow(flat)
+        else:
+            raise ValueError("format must be one of: json, csv, txt")
+        return destination
+
+    def close(self) -> None:
+        with self._lock:
+            self._connection.close()

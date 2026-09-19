@@ -1,0 +1,1 @@
+"""Desktop application integration layer."""

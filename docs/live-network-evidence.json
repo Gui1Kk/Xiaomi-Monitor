@@ -1,0 +1,228 @@
+{
+  "schema_version": 1,
+  "observation_window": {
+    "start": "2026-09-18T16:27:01.2941003-04:00",
+    "end": "2026-09-18T16:30:14.9966372-04:00"
+  },
+  "safety": {
+    "read_only": true,
+    "authentication_attempted": false,
+    "credentials_used": false,
+    "router_or_system_changes": false,
+    "subnet_sweep_performed": false,
+    "reason_no_subnet_sweep": "Gateway, neighbor cache and public Xiaomi APIs identified both expected router models.",
+    "scan_mesh_node_called": false
+  },
+  "network": {
+    "effective_interface": {
+      "alias": "Ethernet 2",
+      "index": 15,
+      "description": "Realtek Gaming 2.5GbE Family Controller #2",
+      "link_speed": "1 Gbps",
+      "ipv4": "192.168.31.100",
+      "prefix_length": 24,
+      "subnet": "192.168.31.0/24",
+      "netmask": "255.255.255.0",
+      "gateway": "192.168.31.1",
+      "dns": ["1.1.1.1", "1.0.0.1"]
+    },
+    "default_routes": [
+      {
+        "interface": "Ethernet 2",
+        "next_hop": "192.168.31.1",
+        "route_metric": 256,
+        "interface_metric": 25,
+        "combined_metric": 281,
+        "effective": true
+      },
+      {
+        "interface": "Radmin VPN",
+        "next_hop": "26.0.0.1",
+        "route_metric": 9256,
+        "interface_metric": 1,
+        "combined_metric": 9257,
+        "effective": false
+      }
+    ],
+    "neighbors": [
+      {
+        "ip": "192.168.31.1",
+        "mac": "50-4F-3B-02-AA-14",
+        "state": "Reachable",
+        "identified": "Xiaomi BE3600"
+      },
+      {
+        "ip": "192.168.31.212",
+        "mac": "44-D8-78-70-CB-C5",
+        "state": "Stale",
+        "identified": null
+      },
+      {
+        "ip": "192.168.31.238",
+        "mac": "A4-BA-70-04-1F-24",
+        "state": "Stale",
+        "identified": "Xiaomi BE5000"
+      }
+    ]
+  },
+  "devices": [
+    {
+      "ip": "192.168.31.1",
+      "mac": "50-4F-3B-02-AA-14",
+      "vendor_family": "Xiaomi Router",
+      "hardware": "RD15",
+      "model": "xiaomi.router.rd15",
+      "display_name": "Xiaomi路由器BE3600 2.5G版",
+      "configured_router_name": "BE3600 (Gateway)",
+      "firmware": "1.0.87",
+      "country_code": "CN",
+      "is_support_mesh": 1,
+      "child_router_raw": "0",
+      "mesh_nodes_present": true,
+      "mesh_nodes_count": 0,
+      "wifi_ap": 1,
+      "new_encrypt_mode": 1,
+      "role": {
+        "l3_gateway": "CONFIRMED",
+        "mesh_controller": "UNCONFIRMED_WITHOUT_AUTH",
+        "evidence": [
+          "Effective Windows default route uses this IP.",
+          "Public init_info identifies RD15/BE3600.",
+          "Public init_info reports isSupportMesh=1."
+        ]
+      },
+      "ports": {
+        "22": "FILTERED/UNKNOWN",
+        "23": "FILTERED/UNKNOWN",
+        "80": "OPEN",
+        "443": "OPEN"
+      }
+    },
+    {
+      "ip": "192.168.31.238",
+      "mac": "A4-BA-70-04-1F-24",
+      "vendor_family": "Xiaomi Router",
+      "hardware": "RD18",
+      "model": "xiaomi.router.rd18",
+      "display_name": "Xiaomi路由器BE5000",
+      "configured_router_name": "BE5000 (Mesh)",
+      "firmware": "1.0.87",
+      "country_code": "CN",
+      "is_support_mesh": 1,
+      "child_router_raw": "0",
+      "mesh_nodes_present": false,
+      "mesh_nodes_count": null,
+      "wifi_ap": 1,
+      "new_encrypt_mode": 1,
+      "role": {
+        "l3_gateway": "NO",
+        "mesh_node": "CONSISTENT_BUT_UNCONFIRMED_WITHOUT_AUTH",
+        "evidence": [
+          "Public init_info identifies RD18/BE5000.",
+          "This IP is not the effective Windows default gateway.",
+          "Configured router name contains Mesh, but name alone is not treated as proof.",
+          "Protected topology endpoints require authentication."
+        ]
+      },
+      "ports": {
+        "22": "FILTERED/UNKNOWN",
+        "23": "FILTERED/UNKNOWN",
+        "80": "OPEN",
+        "443": "OPEN"
+      }
+    }
+  ],
+  "http_discovery": {
+    "certificate_validation": {
+      "192.168.31.1": "SEC_E_UNTRUSTED_ROOT",
+      "192.168.31.238": "SEC_E_UNTRUSTED_ROOT"
+    },
+    "public_paths": [
+      {
+        "path": "/api/xqsystem/init_info",
+        "result_on_both_xiaomi": "HTTP_404"
+      },
+      {
+        "path": "/cgi-bin/luci/api/xqsystem/init_info",
+        "result_on_both_xiaomi": "HTTP_200_JSON_CODE_0"
+      }
+    ],
+    "protected_get_paths": [
+      "/cgi-bin/luci/api/xqnetwork/topo_graph",
+      "/cgi-bin/luci/api/misystem/devicelist",
+      "/cgi-bin/luci/api/xqsystem/mesh_nodes",
+      "/cgi-bin/luci/api/xqnetwork/mesh_nodes",
+      "/cgi-bin/luci/api/xqsystem/status",
+      "/cgi-bin/luci/api/xqsystem/router_name"
+    ],
+    "protected_result_on_both_xiaomi": {
+      "http_status": 200,
+      "json_code": 401,
+      "json_message": "Invalid token"
+    },
+    "init_info_timings_ms": {
+      "192.168.31.1": {
+        "http": 222,
+        "https": 302
+      },
+      "192.168.31.238": {
+        "http": 198,
+        "https": 378
+      }
+    }
+  },
+  "icmp": [
+    {
+      "target": "192.168.31.1",
+      "label": "BE3600",
+      "sent": 10,
+      "received": 10,
+      "loss_percent": 0.0,
+      "min_ms": 2.0,
+      "average_ms": 3.1,
+      "max_ms": 5.0,
+      "approx_jitter_mean_absolute_delta_ms": 1.22
+    },
+    {
+      "target": "192.168.31.238",
+      "label": "BE5000",
+      "sent": 10,
+      "received": 10,
+      "loss_percent": 0.0,
+      "min_ms": 0.0,
+      "average_ms": 0.0,
+      "max_ms": 0.0,
+      "approx_jitter_mean_absolute_delta_ms": 0.0,
+      "resolution_note": "Windows integer millisecond counter; zero means below one millisecond."
+    },
+    {
+      "target": "1.1.1.1",
+      "label": "Internet ICMP",
+      "sent": 10,
+      "received": 10,
+      "loss_percent": 0.0,
+      "min_ms": 31.0,
+      "average_ms": 32.0,
+      "max_ms": 33.0,
+      "approx_jitter_mean_absolute_delta_ms": 0.89
+    }
+  ],
+  "internet_check": {
+    "dns_example_com": "SUCCESS",
+    "https_example_com_status": 200,
+    "dns_ms": 43,
+    "connect_ms": 81,
+    "tls_ms": 412,
+    "total_ms": 450
+  },
+  "unavailable_without_authenticated_or_shell_access": [
+    "authenticated mesh topology",
+    "temperature",
+    "cpu load",
+    "cpu frequency",
+    "ram metrics",
+    "thermal zones",
+    "cooling devices",
+    "thermal throttling evidence"
+  ]
+}

@@ -1,0 +1,60 @@
+{
+  "network": {
+    "adapter": "Ethernet 2",
+    "ipv4": "192.168.31.100",
+    "prefix_length": 24,
+    "subnet": "192.168.31.0/24",
+    "gateway": "192.168.31.1",
+    "dns": [
+      "1.1.1.1",
+      "1.0.0.1"
+    ]
+  },
+  "routers": [
+    {
+      "ip": "192.168.31.1",
+      "model": "xiaomi.router.rd15",
+      "hardware": "RD15",
+      "firmware": "1.0.87",
+      "role": "UNKNOWN",
+      "role_evidence": [
+        "child_router=false is ambiguous without explicit topology role"
+      ],
+      "api_paths": [
+        "/cgi-bin/luci/api/xqsystem/init_info"
+      ],
+      "ports": {
+        "22": "FILTERED/UNKNOWN",
+        "23": "FILTERED/UNKNOWN",
+        "80": "OPEN",
+        "443": "OPEN"
+      },
+      "ping_ms": 3.0,
+      "packet_loss_percent": 0.0,
+      "thermal_status": "UNKNOWN / INSUFFICIENT DATA"
+    },
+    {
+      "ip": "192.168.31.238",
+      "model": "xiaomi.router.rd18",
+      "hardware": "RD18",
+      "firmware": "1.0.87",
+      "role": "UNKNOWN",
+      "role_evidence": [
+        "child_router=false is ambiguous without explicit topology role"
+      ],
+      "api_paths": [
+        "/cgi-bin/luci/api/xqsystem/init_info"
+      ],
+      "ports": {
+        "22": "FILTERED/UNKNOWN",
+        "23": "FILTERED/UNKNOWN",
+        "80": "OPEN",
+        "443": "OPEN"
+      },
+      "ping_ms": 1.0,
+      "packet_loss_percent": 0.0,
+      "thermal_status": "UNKNOWN / INSUFFICIENT DATA"
+    }
+  ],
+  "diagnostics": []
+}

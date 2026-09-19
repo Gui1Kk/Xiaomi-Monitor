@@ -1,0 +1,15 @@
+.venv/
+.venv312/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+*.spec.bak
+logs/*.log
+data/*.db
+data/*.db-*
+exports/
+*.egg-info/
