@@ -177,9 +177,13 @@ Implementação, pesquisa, descoberta live, UI e um executável funcional de
 desenvolvimento/build estão presentes. Antes do gate de entrega ainda devem ser
 concluídos:
 
-1. commit inicial e criação/push do repositório GitHub privado;
-2. auditoria independente do AntiGravity, com os seis relatórios em
+1. auditoria independente do AntiGravity, com os seis relatórios em
    `docs/antigravity/` e veredito explícito.
+
+O repositório foi publicado em `git@github.com:Gui1Kk/Xiaomi-Monitor.git` na
+branch `main`. O histórico remoto inicial, que continha apenas um README, foi
+preservado por merge; o commit de implementação e o merge final foram enviados
+com sucesso. O estado da auditoria AntiGravity continua separado desse push.
 
 Até a autenticação real ser exercitada pela UI, topologia formal e telemetria
 interna permanecem não confirmadas. Essa limitação não invalida a descoberta

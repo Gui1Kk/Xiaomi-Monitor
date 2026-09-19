@@ -37,12 +37,12 @@ escopo indicado; `PARTIAL`/`UNVERIFIED` não são aprovação do requisito.
 | R-029 | Dependências reproduzíveis e build documentado | `requirements*.txt`, `pyproject.toml`, `build.bat` | instalação/build | real/review | PASS | `cmd /c build.bat`, exit code 0 | Dependências com operadores `>=` ainda permitem drift futuro |
 | R-030 | EXE inicia, permanece responsivo e fecha/reabre | `launcher.py`, spec | smoke de processo | real atual | PASS | `dist/XiaomiMeshMonitor.exe`, SHA-256 registrado no relatório | Não assinado digitalmente |
 | R-031 | Relatório para AntiGravity e prompt mestre | `docs/*.md` | inspeção de arquivos | review | PARTIAL | `docs/ANTIGRAVITY_EXTREME_REVIEW_PROMPT.md` | Relatórios de `docs/antigravity/` serão produzidos pela auditoria |
-| R-032 | Repositório Git remoto criado e publicado | Git | `git`/`gh` | ausente | NOT RUN | — | Será executado no remoto fornecido pelo usuário |
+| R-032 | Repositório Git remoto criado e publicado | Git | `git push origin main` | real atual | PASS | `git@github.com:Gui1Kk/Xiaomi-Monitor.git`, branch `main` | Repositório privado; commit remoto verificado |
 
 ## Leitura do gate
 
-Esta matriz não autoriza `APPROVED`. Os itens R-007, R-009, R-021, R-023,
-R-031 e R-032 exigem validação ou integração adicional. O
+Esta matriz não autoriza `APPROVED`. Os itens R-007, R-009, R-021, R-023 e
+R-031 exigem validação ou integração adicional. O
 AntiGravity deve repetir a auditoria contra o estado final, atualizar esta
 matriz ou criar a própria matriz em `docs/antigravity/TEST_REPORT.md` e usar
 `FINAL_VERDICT=RETURN_TO_CODEX` se qualquer requisito essencial permanecer
