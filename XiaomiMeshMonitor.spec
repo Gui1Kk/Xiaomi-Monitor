@@ -10,6 +10,8 @@ a = Analysis(
         "PySide6.QtGui",
         "PySide6.QtWidgets",
         "pyqtgraph",
+        "qfluentwidgets",
+        "qframelesswindow",
         "paramiko",
         "psutil",
         "httpx",

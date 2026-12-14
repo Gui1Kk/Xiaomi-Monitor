@@ -4,14 +4,16 @@ from dataclasses import asdict, is_dataclass
 from typing import Any
 
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import (
-    QFormLayout,
-    QGroupBox,
-    QHBoxLayout,
-    QLabel,
-    QPushButton,
-    QVBoxLayout,
-    QWidget,
+from PySide6.QtWidgets import QFormLayout, QGridLayout, QVBoxLayout, QWidget
+from qfluentwidgets import (
+    BodyLabel,
+    CaptionLabel,
+    ElevatedCardWidget,
+    InfoBadge,
+    PrimaryPushButton,
+    PushButton,
+    StrongBodyLabel,
+    SubtitleLabel,
 )
 
 from collectors.api import normalize_cpu_load_percent
@@ -59,7 +61,17 @@ def canonical_cpu_load_percent(data: dict[str, Any]) -> float | None:
     return normalize_cpu_load_percent(nested(data, "metrics.cpu_load"))
 
 
-class RouterCard(QGroupBox):
+class StatusLine(CaptionLabel):
+    """Fluent replacement for QStatusBar keeping its showMessage/currentMessage API."""
+
+    def showMessage(self, message: str) -> None:
+        self.setText(message)
+
+    def currentMessage(self) -> str:
+        return self.text()
+
+
+class RouterCard(ElevatedCardWidget):
     open_web = Signal(str)
     open_ssh = Signal(str)
     collect_ssh = Signal(str)
@@ -102,35 +114,52 @@ class RouterCard(QGroupBox):
         ip = str(nested(self.data, "ip", "identity.ip") or "")
         role = nested(self.data, "role", "identity.role") or "UNKNOWN"
         model = nested(self.data, "model", "identity.model", "identity.hardware") or "Xiaomi Router"
-        self.setTitle(f"{model} — {getattr(role, 'value', role)}")
+        role_text = str(getattr(role, "value", role))
+        self.setMinimumWidth(380)
+        self.setMaximumWidth(460)
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(12)
+        header = QGridLayout()
+        header.addWidget(SubtitleLabel(str(model)), 0, 0)
+        badge = InfoBadge.success(role_text) if role_text == "MAIN" else InfoBadge.info(role_text)
+        header.addWidget(badge, 0, 1)
+        header.addWidget(CaptionLabel(ip), 1, 0)
+        header.setColumnStretch(0, 1)
+        root.addLayout(header)
+
         form = QFormLayout()
+        form.setHorizontalSpacing(24)
+        form.setVerticalSpacing(6)
         for label, paths, suffix in self._fields:
             value = (
                 canonical_cpu_load_percent(self.data)
                 if label == "CPU Load"
                 else nested(self.data, *paths)
             )
-            form.addRow(label, QLabel(display(value, suffix)))
+            form.addRow(BodyLabel(label), StrongBodyLabel(display(value, suffix)))
         root.addLayout(form)
 
-        buttons = QHBoxLayout()
-        for text, signal in (
-            ("OPEN WEB UI", self.open_web),
-            ("SSH", self.open_ssh),
-            ("SSH COLLECT", self.collect_ssh),
-            ("TELNET", self.open_telnet),
-            ("RAW API", self.raw_api),
-            ("LOGIN", self.authenticate),
+        buttons = QGridLayout()
+        buttons.setSpacing(8)
+        for index, (text, signal) in enumerate(
+            (
+                ("Login", self.authenticate),
+                ("Open web UI", self.open_web),
+                ("Raw API", self.raw_api),
+                ("SSH", self.open_ssh),
+                ("SSH collect", self.collect_ssh),
+                ("Telnet", self.open_telnet),
+            )
         ):
-            button = QPushButton(text)
+            button = PrimaryPushButton(text) if index == 0 else PushButton(text)
             button.clicked.connect(lambda _checked=False, s=signal, host=ip: s.emit(host))
-            if text in {"SSH", "SSH COLLECT"}:
+            if text in {"SSH", "SSH collect"}:
                 button.setEnabled(self._port_open(22))
-            elif text == "TELNET":
+            elif text == "Telnet":
                 button.setEnabled(self._port_open(23))
-            buttons.addWidget(button)
+            buttons.addWidget(button, index // 3, index % 3)
         root.addLayout(buttons)
 
     def _port_open(self, port: int) -> bool:

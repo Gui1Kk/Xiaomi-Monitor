@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import platform
 import re
+import subprocess
 import time
 from itertools import pairwise
 from typing import Any
@@ -49,7 +50,11 @@ class ExternalMetricsCollector:
             command = ["ping", "-c", str(self.ping_count), "-W", str(max(1, int(self.timeout))), host]
         try:
             process = await asyncio.create_subprocess_exec(
-                *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                *command,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                # Windowed EXE: hide the console window ping would otherwise flash.
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             stdout, _stderr = await asyncio.wait_for(
                 process.communicate(), timeout=self.timeout * self.ping_count + 1.0

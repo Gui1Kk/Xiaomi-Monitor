@@ -17,34 +17,44 @@ from typing import Any
 
 import pyqtgraph as pg
 from PySide6.QtCore import QObject, QSettings, QTimer, Signal
-from PySide6.QtGui import QAction, QCloseEvent
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
-    QCheckBox,
-    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QInputDialog,
-    QLabel,
     QLineEdit,
-    QMainWindow,
     QMessageBox,
-    QPlainTextEdit,
-    QPushButton,
-    QScrollArea,
     QSplitter,
-    QTableWidget,
     QTableWidgetItem,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
+from qfluentwidgets import (
+    BodyLabel,
+    CaptionLabel,
+    CardWidget,
+    CheckBox,
+    DoubleSpinBox,
+    FluentWindow,
+    LineEdit,
+    NavigationItemPosition,
+    PlainTextEdit,
+    PushButton,
+    ScrollArea,
+    StrongBodyLabel,
+    TableWidget,
+    TitleLabel,
+)
+from qfluentwidgets import FluentIcon as FIF
 
 from storage import sanitize
 from xiaomi_mesh_monitor.app.paths import export_dir
 from xiaomi_mesh_monitor.app.thermal_experiments import ThermalExperimentStore
+from xiaomi_mesh_monitor.ui.theme import PLOT_BACKGROUND
 from xiaomi_mesh_monitor.ui.widgets import (
     RouterCard,
+    StatusLine,
     as_mapping,
     canonical_cpu_load_percent,
     display,
@@ -133,7 +143,7 @@ class Bridge(QObject):
             self.thread.join(timeout=5)
 
 
-class MainWindow(QMainWindow):
+class MainWindow(FluentWindow):
     def __init__(self, service: Any, experiment_store: ThermalExperimentStore) -> None:
         super().__init__()
         self.service = service
@@ -150,8 +160,8 @@ class MainWindow(QMainWindow):
         self.settings = QSettings("Gui1Kk", "XiaomiMeshMonitor")
 
         self.setWindowTitle("Xiaomi Mesh Monitor")
-        self.resize(1320, 820)
-        self._build_menu()
+        self.resize(1360, 860)
+        self.setMicaEffectEnabled(True)
         self._build_ui()
 
         self.refresh_timer = QTimer(self)
@@ -159,62 +169,84 @@ class MainWindow(QMainWindow):
         self.refresh_timer.timeout.connect(self.refresh)
         QTimer.singleShot(100, self.startup)
 
-    def _build_menu(self) -> None:
-        menu = self.menuBar().addMenu("File")
-        for label, fmt in (("Export JSON", "json"), ("Export CSV", "csv"), ("Export TXT", "txt")):
-            action = QAction(label, self)
-            action.triggered.connect(lambda _checked=False, f=fmt: self.export(f))
-            menu.addAction(action)
+    def statusBar(self) -> StatusLine:
+        return self.status_line
+
+    @staticmethod
+    def _page(name: str, page: QWidget) -> QWidget:
+        page.setObjectName(name)
+        layout = page.layout()
+        if layout is not None:
+            layout.setContentsMargins(36, 28, 36, 28)
+            layout.setSpacing(16)
+        return page
+
+    def _summary_tile(self, title: str, value: str) -> tuple[CardWidget, StrongBodyLabel]:
+        tile = CardWidget()
+        layout = QVBoxLayout(tile)
+        layout.setContentsMargins(18, 12, 18, 12)
+        layout.addWidget(CaptionLabel(title))
+        label = StrongBodyLabel(value)
+        layout.addWidget(label)
+        return tile, label
 
     def _build_ui(self) -> None:
-        root = QWidget()
-        layout = QVBoxLayout(root)
+        dashboard = QWidget()
+        layout = QVBoxLayout(dashboard)
+        layout.addWidget(TitleLabel("Mesh overview"))
+        self.status_line = StatusLine("Starting read-only discovery…")
+        layout.addWidget(self.status_line)
 
-        header = QHBoxLayout()
-        title = QLabel("XIAOMI MESH MONITOR")
-        title.setStyleSheet("font-size: 24px; font-weight: 800;")
-        header.addWidget(title)
-        header.addStretch()
-        self.internet_label = QLabel("Internet: CHECKING")
-        self.mesh_label = QLabel("Mesh: DISCOVERING")
-        self.main_label = QLabel("Main Router: N/A")
-        self.nodes_label = QLabel("Nodes: 0")
-        self.updated_label = QLabel("Last Update: N/A")
-        for widget in (
-            self.internet_label,
-            self.mesh_label,
-            self.main_label,
-            self.nodes_label,
-            self.updated_label,
+        tiles = QHBoxLayout()
+        tiles.setSpacing(12)
+        self.internet_label = StrongBodyLabel()
+        self.mesh_label = StrongBodyLabel()
+        self.main_label = StrongBodyLabel()
+        self.nodes_label = StrongBodyLabel()
+        self.updated_label = StrongBodyLabel()
+        for name, initial in (
+            ("internet_label", "Internet: CHECKING"),
+            ("mesh_label", "Mesh: DISCOVERING"),
+            ("main_label", "Main Router: N/A"),
+            ("nodes_label", "Nodes: 0"),
+            ("updated_label", "Last Update: N/A"),
         ):
-            header.addWidget(widget)
-        layout.addLayout(header)
+            caption, value = initial.split(": ", 1)
+            tile, label = self._summary_tile(caption, value)
+            # Keep "<caption>: <value>" text so render code and tests stay unchanged.
+            label.setText(initial)
+            setattr(self, name, label)
+            tiles.addWidget(tile)
+        layout.addLayout(tiles)
 
-        self.tabs = QTabWidget()
         self.dashboard_layout = QHBoxLayout()
+        self.dashboard_layout.setSpacing(16)
         dashboard_content = QWidget()
+        dashboard_content.setObjectName("dashboardContent")
+        dashboard_content.setStyleSheet("#dashboardContent { background: transparent; }")
         dashboard_content.setLayout(self.dashboard_layout)
-        self.dashboard_scroll = QScrollArea()
+        self.dashboard_scroll = ScrollArea()
         self.dashboard_scroll.setWidgetResizable(True)
+        self.dashboard_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         self.dashboard_scroll.setWidget(dashboard_content)
-        self.tabs.addTab(self.dashboard_scroll, "Dashboard")
+        layout.addWidget(self.dashboard_scroll, 1)
 
-        self.history_tab = self._build_history_tab()
-        self.tabs.addTab(self.history_tab, "History")
-        self.diagnostics_tab = self._build_diagnostics_tab()
-        self.tabs.addTab(self.diagnostics_tab, "Diagnostics")
-        self.thermal_tab = self._build_thermal_tab()
-        self.tabs.addTab(self.thermal_tab, "Thermal A/B")
-        self.settings_tab = self._build_settings_tab()
-        self.tabs.addTab(self.settings_tab, "Alerts")
-        layout.addWidget(self.tabs)
-        self.setCentralWidget(root)
-        self.statusBar().showMessage("Starting read-only discovery…")
+        self.addSubInterface(self._page("dashboardPage", dashboard), FIF.HOME, "Dashboard")
+        self.history_tab = self._page("historyPage", self._build_history_tab())
+        self.addSubInterface(self.history_tab, FIF.HISTORY, "History")
+        self.diagnostics_tab = self._page("diagnosticsPage", self._build_diagnostics_tab())
+        self.addSubInterface(self.diagnostics_tab, FIF.DEVELOPER_TOOLS, "Diagnostics")
+        self.thermal_tab = self._page("thermalPage", self._build_thermal_tab())
+        self.addSubInterface(self.thermal_tab, FIF.CALORIES, "Thermal A/B")
+        self.settings_tab = self._page("settingsPage", self._build_settings_tab())
+        self.addSubInterface(
+            self.settings_tab, FIF.SETTING, "Settings", NavigationItemPosition.BOTTOM
+        )
 
     def _build_history_tab(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        self.plot = pg.PlotWidget(background="#10151d")
+        self.plot = pg.PlotWidget(background=PLOT_BACKGROUND)
         self.plot.addLegend()
         self.plot.showGrid(x=True, y=True, alpha=0.2)
         self.plot.setLabel("bottom", "Time", units="s")
@@ -227,7 +259,7 @@ class MainWindow(QMainWindow):
             ("6 h", 21600),
             ("24 h", 86400),
         ):
-            button = QPushButton(label)
+            button = PushButton(label)
             button.clicked.connect(lambda _checked=False, s=seconds: self._draw_history(s))
             intervals.addWidget(button)
         intervals.addStretch()
@@ -244,25 +276,31 @@ class MainWindow(QMainWindow):
             ("REAUTHENTICATE", self._reauthenticate_selected),
             ("TEST ALL READ-ONLY ENDPOINTS", self.test_read_only_endpoints),
         ):
-            button = QPushButton(label)
+            button = PushButton(label)
             button.clicked.connect(lambda _checked=False, action=callback: action())
             controls.addWidget(button)
         controls.addStretch()
+        for label, fmt in (("Export JSON", "json"), ("Export CSV", "csv"), ("Export TXT", "txt")):
+            button = PushButton(label)
+            button.clicked.connect(lambda _checked=False, f=fmt: self.export(f))
+            controls.addWidget(button)
         layout.addLayout(controls)
 
         manual = QHBoxLayout()
-        self.manual_host_input = QLineEdit()
+        self.manual_host_input = LineEdit()
         self.manual_host_input.setPlaceholderText("Manual private IPv4 fallback (optional)")
         manual.addWidget(self.manual_host_input)
-        manual_button = QPushButton("RESCAN WITH MANUAL IP")
+        manual_button = PushButton("RESCAN WITH MANUAL IP")
         manual_button.clicked.connect(self._startup_manual)
         manual.addWidget(manual_button)
         layout.addLayout(manual)
 
         splitter = QSplitter()
-        self.network_table = QTableWidget(0, 2)
+        self.network_table = TableWidget()
+        self.network_table.setColumnCount(2)
         self.network_table.setHorizontalHeaderLabels(["Network field", "Value"])
-        self.router_table = QTableWidget(0, 8)
+        self.router_table = TableWidget()
+        self.router_table.setColumnCount(8)
         self.router_table.setHorizontalHeaderLabels(
             ["IP", "Role", "Model", "Firmware", "HTTP", "HTTPS", "SSH", "Telnet"]
         )
@@ -270,7 +308,7 @@ class MainWindow(QMainWindow):
         splitter.addWidget(self.router_table)
         splitter.setSizes([400, 800])
         layout.addWidget(splitter)
-        self.diagnostics_text = QPlainTextEdit()
+        self.diagnostics_text = PlainTextEdit()
         self.diagnostics_text.setReadOnly(True)
         layout.addWidget(self.diagnostics_text)
         return page
@@ -278,7 +316,7 @@ class MainWindow(QMainWindow):
     def _build_thermal_tab(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        warning = QLabel(
+        warning = BodyLabel(
             "Passive observation only. This feature never generates router load or changes settings."
         )
         warning.setWordWrap(True)
@@ -288,19 +326,19 @@ class MainWindow(QMainWindow):
             ("START TEST A — PASSIVE COOLING", "A"),
             ("START TEST B — FAN COOLING", "B"),
         ):
-            button = QPushButton(label)
+            button = PushButton(label)
             button.clicked.connect(
                 lambda _checked=False, value=code: self.start_thermal_test(value)
             )
             buttons.addWidget(button)
-        stop = QPushButton("STOP TEST")
+        stop = PushButton("STOP TEST")
         stop.clicked.connect(self.stop_thermal_test)
         buttons.addWidget(stop)
-        compare = QPushButton("COMPARE A/B")
+        compare = PushButton("COMPARE A/B")
         compare.clicked.connect(self.compare_thermal_tests)
         buttons.addWidget(compare)
         layout.addLayout(buttons)
-        self.thermal_output = QPlainTextEdit()
+        self.thermal_output = PlainTextEdit()
         self.thermal_output.setReadOnly(True)
         layout.addWidget(self.thermal_output)
         return page
@@ -308,18 +346,18 @@ class MainWindow(QMainWindow):
     def _build_settings_tab(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        explanation = QLabel(
+        explanation = BodyLabel(
             "Alert thresholds are user-defined and disabled by default. Enabling a temperature "
             "threshold does not claim it is a chipset limit and cannot by itself confirm throttling."
         )
         explanation.setWordWrap(True)
         layout.addWidget(explanation)
-        self.alerts_enabled = QCheckBox("Enable user-defined threshold alerts")
+        self.alerts_enabled = CheckBox("Enable user-defined threshold alerts")
         self.alerts_enabled.setChecked(self.settings.value("alerts/enabled", False, type=bool))
         layout.addWidget(self.alerts_enabled)
 
         form = QFormLayout()
-        self.alert_controls: dict[str, QDoubleSpinBox] = {}
+        self.alert_controls: dict[str, DoubleSpinBox] = {}
         definitions = (
             ("temperature_warning", "Temperature warning (°C)", 0.0, 150.0, 75.0),
             ("temperature_critical", "Temperature critical (°C)", 0.0, 150.0, 90.0),
@@ -329,14 +367,14 @@ class MainWindow(QMainWindow):
             ("mesh_rssi", "Mesh RSSI warning below (dBm)", -120.0, 0.0, -70.0),
         )
         for key, label, minimum, maximum, default in definitions:
-            control = QDoubleSpinBox()
+            control = DoubleSpinBox()
             control.setRange(minimum, maximum)
             control.setDecimals(1)
             control.setValue(float(self.settings.value(f"alerts/{key}", default)))
             self.alert_controls[key] = control
             form.addRow(label, control)
         layout.addLayout(form)
-        save = QPushButton("SAVE ALERT SETTINGS")
+        save = PushButton("SAVE ALERT SETTINGS")
         save.clicked.connect(self._save_alert_settings)
         layout.addWidget(save)
         layout.addStretch()
@@ -495,7 +533,7 @@ class MainWindow(QMainWindow):
                 item.widget().deleteLater()
         if not routers:
             self.dashboard_layout.addWidget(
-                QLabel("No Xiaomi routers identified yet. See Diagnostics.")
+                BodyLabel("No Xiaomi routers identified yet. See Diagnostics.")
             )
         for router in routers:
             card = RouterCard(router)

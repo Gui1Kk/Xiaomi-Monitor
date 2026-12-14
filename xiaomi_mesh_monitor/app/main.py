@@ -9,7 +9,7 @@ from xiaomi_mesh_monitor.app.logging_setup import configure_logging
 from xiaomi_mesh_monitor.app.paths import data_dir
 from xiaomi_mesh_monitor.app.thermal_experiments import ThermalExperimentStore
 from xiaomi_mesh_monitor.ui.main_window import MainWindow
-from xiaomi_mesh_monitor.ui.theme import DARK_STYLE
+from xiaomi_mesh_monitor.ui.theme import apply_theme
 
 
 def main() -> int:
@@ -18,7 +18,7 @@ def main() -> int:
     application = QApplication(sys.argv)
     application.setApplicationName("Xiaomi Mesh Monitor")
     application.setOrganizationName("Gui1Kk")
-    application.setStyleSheet(DARK_STYLE)
+    apply_theme()
     try:
         from diagnostics.service import MonitorService
 

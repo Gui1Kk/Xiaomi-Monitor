@@ -29,6 +29,8 @@ def _run(args: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
         errors="replace",
         timeout=timeout,
         check=False,
+        # Windowed EXE: hide the console each child process would otherwise flash.
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
 
 
