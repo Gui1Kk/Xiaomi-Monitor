@@ -18,8 +18,8 @@
 | Subnet | `192.168.31.0/24` (mascara `255.255.255.0`) |
 | Gateway efetivo | `192.168.31.1`, via Ethernet 2, metrica combinada 281 |
 | DNS configurado na LAN | `1.1.1.1`, `1.0.0.1` |
-| Xiaomi BE3600 | Detectado em `192.168.31.1`, MAC `50-4F-3B-02-AA-14`, hardware `RD15`, modelo `xiaomi.router.rd15`, firmware `1.0.87` |
-| Xiaomi BE5000 | Detectado em `192.168.31.238`, MAC `A4-BA-70-04-1F-24`, hardware `RD18`, modelo `xiaomi.router.rd18`, firmware `1.0.87` |
+| Xiaomi BE3600 | Detectado em `192.168.31.1`, MAC `50-4F-3B-xx-xx-xx` (redigido), hardware `RD15`, modelo `xiaomi.router.rd15`, firmware `1.0.87` |
+| Xiaomi BE5000 | Detectado em `192.168.31.238`, MAC `A4-BA-70-xx-xx-xx` (redigido), hardware `RD18`, modelo `xiaomi.router.rd18`, firmware `1.0.87` |
 | API publica funcional | `/cgi-bin/luci/api/xqsystem/init_info`, HTTP e HTTPS nos dois Xiaomi |
 | Caminho curto | `/api/xqsystem/init_info` retorna HTTP 404 nos dois Xiaomi |
 | Topologia protegida | Endpoints testados existem, mas respondem HTTP 200 com JSON `code: 401, msg: Invalid token` sem autenticacao |
@@ -34,16 +34,16 @@
 Ha outras interfaces ativas, mas elas nao sao a LAN Xiaomi:
 
 - `vEthernet (Default Switch)`: `172.23.64.1/20`, sem gateway.
-- `Radmin VPN`: `26.175.169.66/8`, gateway `26.0.0.1`, rota default com metrica combinada 9257.
+- `Radmin VPN`: `26.x.x.x/8` (mascarado), gateway `26.0.0.1`, rota default com metrica combinada 9257.
 - A rota default da Ethernet 2 tem metrica combinada 281 e, portanto, e a rota efetiva observada.
 
 Vizinhos unicast da Ethernet 2 observados:
 
 | IP | MAC | Estado em 16:30:15 | Evidencia adicional |
 |---|---|---|---|
-| `192.168.31.1` | `50-4F-3B-02-AA-14` | Reachable | Ping, web e API Xiaomi responderam |
-| `192.168.31.212` | `44-D8-78-70-CB-C5` | Stale | 5/5 pings perdidos; 22/23/80/443 e HTTP(S) expiraram; nao identificado |
-| `192.168.31.238` | `A4-BA-70-04-1F-24` | Stale apos as sondagens | Ping, web e API Xiaomi responderam |
+| `192.168.31.1` | `50-4F-3B-xx-xx-xx` | Reachable | Ping, web e API Xiaomi responderam |
+| `192.168.31.212` | `44-D8-78-xx-xx-xx` | Stale | 5/5 pings perdidos; 22/23/80/443 e HTTP(S) expiraram; nao identificado |
+| `192.168.31.238` | `A4-BA-70-xx-xx-xx` | Stale apos as sondagens | Ping, web e API Xiaomi responderam |
 
 `192.168.31.212` permanece apenas um registro de vizinho antigo/indisponivel. Nao ha base para classifica-lo como roteador ou Xiaomi.
 

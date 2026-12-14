@@ -47,19 +47,19 @@
     "neighbors": [
       {
         "ip": "192.168.31.1",
-        "mac": "50-4F-3B-02-AA-14",
+        "mac": "50-4F-3B-xx-xx-xx",
         "state": "Reachable",
         "identified": "Xiaomi BE3600"
       },
       {
         "ip": "192.168.31.212",
-        "mac": "44-D8-78-70-CB-C5",
+        "mac": "44-D8-78-xx-xx-xx",
         "state": "Stale",
         "identified": null
       },
       {
         "ip": "192.168.31.238",
-        "mac": "A4-BA-70-04-1F-24",
+        "mac": "A4-BA-70-xx-xx-xx",
         "state": "Stale",
         "identified": "Xiaomi BE5000"
       }
@@ -68,7 +68,7 @@
   "devices": [
     {
       "ip": "192.168.31.1",
-      "mac": "50-4F-3B-02-AA-14",
+      "mac": "50-4F-3B-xx-xx-xx",
       "vendor_family": "Xiaomi Router",
       "hardware": "RD15",
       "model": "xiaomi.router.rd15",
@@ -100,7 +100,7 @@
     },
     {
       "ip": "192.168.31.238",
-      "mac": "A4-BA-70-04-1F-24",
+      "mac": "A4-BA-70-xx-xx-xx",
       "vendor_family": "Xiaomi Router",
       "hardware": "RD18",
       "model": "xiaomi.router.rd18",

@@ -1,6 +1,6 @@
 # Xiaomi Mesh Monitor — relatório de implementação
 
-Data desta consolidação: 2026-09-18, fuso `America/Cuiaba`.
+Data desta consolidação: 2026-12-14, fuso `-04:00` (após mesclagem de `fix/thermal-cpu-normalization` e aplicação das correções da auditoria AntiGravity).
 
 Este documento registra o que foi implementado no repositório, o que foi
 exercitado e o que continua limitado pelo firmware/ambiente. Ele não substitui
@@ -124,76 +124,63 @@ por filtro de dados sensíveis.
 
 ## Evidência live registrada
 
-O relatório completo está em [`live-network-report.md`](live-network-report.md)
-e o resultado sanitizado do serviço em [`runtime-smoke.json`](runtime-smoke.json).
-Em 2026-09-18, sem autenticação:
+O relatório histórico de referência está em [`live-network-report.md`](live-network-report.md)
+e o resultado sanitizado atual do serviço em [`runtime-smoke.json`](runtime-smoke.json).
+Em 2026-12-14, sem autenticação (`python scripts/live_smoke.py --output docs/runtime-smoke.json`):
 
 | Equipamento | Identidade observada | Papel | Rede |
 |---|---|---|---|
-| BE3600 | RD15, firmware 1.0.87, `192.168.31.1` | Gateway IPv4 efetivo; Mesh ainda não comprovado | HTTP/HTTPS abertos; 22/23 `FILTERED/UNKNOWN` |
-| BE5000 | RD18, firmware 1.0.87, `192.168.31.238` | Não é gateway; node consistente com a topologia informada, mas não confirmado pela API | HTTP/HTTPS abertos; 22/23 `FILTERED/UNKNOWN` |
+| BE3600 | RD15, firmware 1.0.87, `192.168.31.1` | Gateway IPv4 efetivo; Mesh ainda não comprovado | HTTP/HTTPS abertos; 22/23 `CLOSED` |
+| BE5000 | RD18, firmware 1.0.87, `192.168.31.238` | Não é gateway; node consistente com a topologia informada, mas não confirmado pela API | HTTP/HTTPS abertos; 22/23 `CLOSED` |
 
 Ambos responderam somente à variante LuCI de `init_info`. A coleta externa
-registrou perda de pacotes de 0% no ciclo observado. O probe de Internet para
-`1.1.1.1` registrou 32,75 ms de ping, 0% de perda, jitter aproximado de 1 ms e
-HTTP 301 em aproximadamente 79,37 ms. Temperatura, frequência, RAM,
+registrou ping médio de 1,0 ms e perda de pacotes de 0% no ciclo observado. O probe de Internet para
+`1.1.1.1` registrou 27,75 ms de ping, 0% de perda, jitter aproximado de 0,67 ms e
+HTTP 301 em aproximadamente 77,76 ms. Temperatura, frequência, RAM,
 armazenamento, thermal zones e cooling devices não foram observados porque a
-autenticação não concluiu e SSH não estava disponível; o resultado correto é
+autenticação exige credencial do usuário e SSH estava `CLOSED`; o resultado correto é
 `UNKNOWN / INSUFFICIENT DATA`.
 
 ## Validação automatizada disponível
 
-Rodada final registrada em 2026-09-18, fuso `America/Cuiaba`:
+Rodada final registrada em 2026-12-14, fuso `-04:00`:
 
-- `cmd /c build.bat`: **exit code 0**;
-- `\.venv312\Scripts\python.exe -m pytest -q`: **26 passed**;
+- `cmd /c build.bat`: **exit code 0** (`51,85 s`);
+- `\.venv312\Scripts\python.exe -m pytest -q`: **91 passed**;
 - `\.venv312\Scripts\python.exe -m ruff check .`: **All checks passed**;
 - `\.venv312\Scripts\python.exe -m compileall -q ...`: **pass**;
-- `git diff --check`: **pass**;
-- `\.venv312\Scripts\python.exe -m scripts.live_smoke --output docs\\runtime-smoke.json`:
-  **pass**, encontrou os dois roteadores na LAN;
-- smoke GUI do EXE: dois ciclos consecutivos de abrir → aguardar janela
-  responsiva → fechar normalmente; todos os processos encerraram: **pass**;
-- persistência real: `history.db` permaneceu íntegro durante os dois ciclos e
-  continha 58 snapshots dos dois roteadores após a reabertura: **pass**;
-- regressão de autenticação: raiz sem desafio → `/cgi-bin/luci/web` → POST de
-  login, sem persistir segredo;
-- testes de SHA-1/SHA-256, fallback único, renovação single-flight após 401,
-  timeout sem segunda tentativa, collectors independentes e fallbacks de
-  firmware, topologia candidata, missing versus zero, parser PT-BR, SSH,
-  térmica A/B, exportação completa, histórico reidratado e UI smoke;
-- `compileall` e `git diff --check`: executados sem erro reportado;
-- lint do entry point `launcher.py` foi corrigido e a rodada final passou.
+- `\.venv312\Scripts\python.exe scripts\live_smoke.py --output docs\runtime-smoke.json`:
+  **pass**, selecionou `Ethernet 2` e encontrou os dois roteadores na LAN (`22/23 CLOSED`, `80/443 OPEN`);
+- smoke GUI do EXE: três ciclos consecutivos (repositório, reabertura e caminho com espaços fora do repositório) com janela `"Xiaomi Mesh Monitor"` responsiva e encerramento limpo (`EXIT_CODE=0`, 0 erros em `application.log`);
+- persistência e logs: `discovery.log` registrou ambos os roteadores e a rede real sem segredos;
+- regressão de segurança e contrato: `READ_ONLY_ALLOWED_PATHS` em `MiWifiClient`, redação em `SensitiveDataFilter` (inclusive `exc_info`) e `sanitize()`, `StrEnum`, fila de cliques da UI com `busy`, drenagem de futures no `Bridge.shutdown()`, limpeza de `ping.exe` em timeout, glob SSH `trip_point_*_temp`, `probe_port` Windows (`WinError 1225`) e `assets/app_icon.ico`.
 
 ## Build e executável
 
-O build usa Python 3.12.14, PySide6 6.8.3 e PyInstaller 6.22.3 no ambiente
-`.venv312`. O `build.bat` escolhe esse ambiente, executa a suíte antes do
+O build usa Python 3.12.14, PySide6 6.8.3, PySide6-Fluent-Widgets 1.11.3 e PyInstaller 6.22.3 no ambiente
+`.venv312`. O `build.bat` escolhe esse ambiente, limpa `dist\XiaomiMeshMonitorDir`, executa a suíte antes do
 PyInstaller e restringe o `PATH` durante o empacotamento para evitar que DLLs
 nativas de ferramentas externas contaminem o bundle.
 
-O EXE final em `dist/XiaomiMeshMonitor.exe` foi reconstruído depois da correção
-do desafio LuCI e passou o smoke/lifecycle. Evidência do artefato:
+O EXE final em `dist/XiaomiMeshMonitor.exe` foi reconstruído após todas as correções
+da auditoria e passou os três ciclos de smoke/lifecycle. Evidência do artefato:
 
 | Campo | Valor |
 |---|---|
-| Caminho | `C:\\Users\\guiga\\Documents\\Xiaomi-Monitor\\dist\\XiaomiMeshMonitor.exe` |
-| Tamanho | 70.479.810 bytes |
-| Timestamp do arquivo | 2026-09-18 22:25:17 -04:00 |
-| SHA-256 | `F9203274AD39CBE8ECE389542B93ADF92F5333FE7FF5732BB59E55B9F4D0EF15` |
+| Caminho | `C:\Users\guiga\Documents\Xiaomi-Monitor\dist\XiaomiMeshMonitor.exe` |
+| Tamanho | 72.808.180 bytes |
+| Timestamp do arquivo | 2026-12-14 01:03:57 -04:00 |
+| SHA-256 | `75E0C266211D39087270959FF34808827AA0612C2FC0EE5B11A342E4E6914ECD` |
 | Assinatura Authenticode | não assinada; risco residual explícito |
 
 ## Estado de entrega
 
-Implementação, pesquisa, descoberta live, UI e um executável funcional de
-desenvolvimento/build estão presentes. Antes do gate integral ainda devem ser
-concluídos:
+Implementação, mesclagem da branch `fix/thermal-cpu-normalization`, correções da auditoria
+(`AG-001`..`AG-024`), suíte ampliada (91 testes) e executável validado com ícone dedicado estão
+presentes em `main`. Antes do gate integral ainda permanecem pendentes:
 
-1. login real bem-sucedido pela UI e coleta autenticada sanitizada;
-2. comprovação explícita da topologia `MAIN/CONTROLLER → MESH NODE` e da
-   telemetria interna disponível no firmware;
-3. auditoria independente do AntiGravity, com os seis relatórios em
-   `docs/antigravity/` e veredito explícito.
+1. revisão independente pelo Codex dos seis relatórios em `docs/antigravity/` e verificação das correções aplicadas;
+2. login real bem-sucedido pela UI em sessão com credencial do usuário, coleta autenticada sanitizada e comprovação live de topologia `MAIN/CONTROLLER → MESH NODE` e telemetria interna.
 
 O repositório foi publicado em `git@github.com:Gui1Kk/Xiaomi-Monitor.git` na
 branch `main`. O histórico remoto inicial, que continha apenas um README, foi

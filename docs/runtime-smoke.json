@@ -6,15 +6,16 @@
     "subnet": "192.168.31.0/24",
     "gateway": "192.168.31.1",
     "dns": [
-      "1.1.1.1",
-      "1.0.0.1"
+      "fe80::xxxx:xxxx:xxxx:xxxx (link-local masked)",
+      "177.93.64.4",
+      "177.93.64.3"
     ],
     "internet_probe_host": "1.1.1.1",
     "internet_metrics": {
-      "ping_ms": 33.0,
+      "ping_ms": 27.75,
       "packet_loss_percent": 0.0,
-      "jitter_ms": 1.3333333333333333,
-      "http_response_ms": 84.39820000057807,
+      "jitter_ms": 0.6666666666666666,
+      "http_response_ms": 77.76450000528712,
       "http_status": 301,
       "http_scheme": "http",
       "available": true
@@ -34,12 +35,12 @@
         "/cgi-bin/luci/api/xqsystem/init_info"
       ],
       "ports": {
-        "22": "FILTERED/UNKNOWN",
-        "23": "FILTERED/UNKNOWN",
+        "22": "CLOSED",
+        "23": "CLOSED",
         "80": "OPEN",
         "443": "OPEN"
       },
-      "ping_ms": 2.5,
+      "ping_ms": 1.0,
       "packet_loss_percent": 0.0,
       "thermal_status": "UNKNOWN / INSUFFICIENT DATA"
     },
@@ -56,8 +57,8 @@
         "/cgi-bin/luci/api/xqsystem/init_info"
       ],
       "ports": {
-        "22": "FILTERED/UNKNOWN",
-        "23": "FILTERED/UNKNOWN",
+        "22": "CLOSED",
+        "23": "CLOSED",
         "80": "OPEN",
         "443": "OPEN"
       },

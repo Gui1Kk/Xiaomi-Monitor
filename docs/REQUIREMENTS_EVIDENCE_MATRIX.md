@@ -1,8 +1,10 @@
 # Matriz de requisitos e evidências
 
-Status desta matriz: consolidação do Codex em 2026-09-18, antes da auditoria
-independente do AntiGravity. `PASS` significa que há evidência atual para o
-escopo indicado; `PARTIAL`/`UNVERIFIED` não são aprovação do requisito.
+Status desta matriz: atualizada em 2026-12-14 após mesclagem de `fix/thermal-cpu-normalization`,
+aplicação das correções da auditoria AntiGravity (`AG-001`..`AG-024`) e validação com 91 testes +
+`live_smoke` + `build.bat` + EXE. A matriz detalhada completa da auditoria encontra-se em
+[`docs/antigravity/TEST_REPORT.md`](antigravity/TEST_REPORT.md). `PASS` significa evidência reproduzível
+atual para o escopo indicado; `PARTIAL`/`BLOCKED` não são aprovação final do requisito.
 
 | ID | Requisito/cenário | Implementação | Método | Tipo de evidência | Resultado | Artefato/comando | Limitação/finding |
 |---|---|---|---|---|---|---|---|
@@ -21,7 +23,7 @@ escopo indicado; `PARTIAL`/`UNVERIFIED` não são aprovação do requisito.
 | R-013 | Collectors independentes e tolerantes a falhas | `collectors/api.py` | teste de collector quebrado | simulado atual | PASS | `tests/test_core.py` | Cobertura live limitada sem login |
 | R-014 | Preservar zero e representar ausência como N/A | `collectors/api.py`, `models.py` | teste missing/zero | simulado atual | PASS | `tests/test_core.py` | — |
 | R-015 | Coletar sistema/WAN/Mesh/dispositivos sem endpoints sensíveis | `collectors/api.py` | revisão de allowlist | review | PASS | `docs/endpoint-catalog.json` | `wifi_detail_all` não é padrão |
-| R-016 | Probes passivos 22/23/80/443 | `discovery/ports.py` | descoberta live | real | PASS | `docs/runtime-smoke.json` | 22/23 ficaram `FILTERED/UNKNOWN`, não “closed” |
+| R-016 | Probes passivos 22/23/80/443 | `discovery/ports.py` | descoberta live + loopback Windows | real | PASS | `docs/runtime-smoke.json`, `tests/test_antigravity_fixes.py` | Timeout `2,5 s` + `WinError 1225` classificaram 22/23 como `CLOSED` e 80/443 como `OPEN` |
 | R-017 | SSH/Telnet somente quando já disponíveis | `ssh/collector.py`, serviço, UI | testes + revisão + portas live | simulado/review/real | PARTIAL | `ssh/collector.py`, `tests/test_core.py` | Collector, fingerprint aprovado e normalização estão integrados; live bloqueado porque 22/23 não estavam abertos |
 | R-018 | Thermal diagnosis multissinal e conservador | `thermal/analyzer.py` | testes de níveis térmicos | simulado atual | PASS | `tests/test_core.py`, `tests/test_thermal_experiments.py` | Telemetria interna live indisponível |
 | R-019 | Não declarar throttling por temperatura isolada | `thermal/analyzer.py` | regressão | simulado atual | PASS | `tests/test_core.py` | — |
@@ -35,8 +37,8 @@ escopo indicado; `PARTIAL`/`UNVERIFIED` não são aprovação do requisito.
 | R-027 | Sessões térmicas A/B sem carga destrutiva | `xiaomi_mesh_monitor/app/thermal_experiments.py` | testes | simulado atual | PASS | `tests/test_thermal_experiments.py` | Throughput é explicitamente opcional |
 | R-028 | Logs separados sem segredos e paths por usuário | `xiaomi_mesh_monitor/app/` | revisão + teste UI | review/simulado | PASS | `xiaomi_mesh_monitor/app/logging_setup.py` | Logs locais existentes não fazem parte do commit |
 | R-029 | Dependências reproduzíveis e build documentado | `requirements*.txt`, `pyproject.toml`, `build.bat` | instalação/build | real/review | PASS | `cmd /c build.bat`, exit code 0 | Dependências diretas estão fixadas; transitivas ainda não possuem lock com hashes e a instalação depende da rede |
-| R-030 | EXE inicia, permanece responsivo e fecha/reabre | `launcher.py`, spec | smoke de processo | real atual | PASS | `dist/XiaomiMeshMonitor.exe`, SHA-256 registrado no relatório | Não assinado digitalmente |
-| R-031 | Relatório para AntiGravity e prompt mestre | `docs/*.md` | inspeção de arquivos | review | PARTIAL | `docs/ANTIGRAVITY_EXTREME_REVIEW_PROMPT.md` | Relatórios de `docs/antigravity/` serão produzidos pela auditoria |
+| R-030 | EXE inicia, permanece responsivo e fecha/reabre | `launcher.py`, spec, `assets/app_icon.ico` | smoke de processo + caminho com espaços | real atual | PASS | `dist/XiaomiMeshMonitor.exe` (`SHA-256 75E0C266...`) | Não assinado digitalmente |
+| R-031 | Relatórios de auditoria AntiGravity e revisão Codex | `docs/antigravity/*.md` | inspeção e execução completa | real | PARTIAL | `docs/antigravity/FINAL_VERDICT.md` | Os 6 relatórios foram gerados/atualizados; aguardando verificação final do Codex sobre as correções |
 | R-032 | Repositório Git remoto criado e publicado | Git | `git push origin main` | real atual | PASS | `git@github.com:Gui1Kk/Xiaomi-Monitor.git`, branch `main` | Repositório privado; commit remoto verificado |
 
 ## Leitura do gate
