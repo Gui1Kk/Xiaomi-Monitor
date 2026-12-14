@@ -9,9 +9,9 @@ Current evidence: `CURRENT_STATE.md`.
 |---|---|---|
 | 1. Functional correctness | Done by Claude Code, awaiting review | 76/76 pytest, fixes in CURRENT_STATE |
 | 2. Integration | Done by Claude Code, awaiting review | full suite + ruff clean; Astra review pending (Codex) |
-| 3. Artifact | Done | EXE rebuilt, SHA256 recorded, open/close OK |
+| 3. Artifact | Done (rerun build.bat with app closed) | Fluent UI EXE `3968aca8…`, tests 76/76 in build.bat |
 | 4. Real QA | Pending | user + Codex: discovery, manual safe login, MAIN/NODE metrics |
-| 5. Delivery | Pending | docs refresh + commit/push after user authorization |
+| 5. Delivery | Partial | commits `099ba61`, `115a903` on `fix/thermal-cpu-normalization`; push/PR need authorization |
 | 6. AntiGravity | Pending | external audit, reserved to Sol |
 
 ## Acceptance criteria
