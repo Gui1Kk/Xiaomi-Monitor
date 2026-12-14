@@ -11,7 +11,7 @@ import re
 import socket
 import threading
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 logger = logging.getLogger("xiaomi_mesh_monitor.api")
@@ -70,7 +70,7 @@ READ_ONLY_COMMANDS: dict[str, str] = {
     "ip_link": "ip -s link 2>/dev/null",
     "ip_route": "ip route 2>/dev/null",
     "mount": "mount 2>/dev/null",
-    "thermal": "for z in /sys/class/thermal/thermal_zone*; do [ -d \"$z\" ] || continue; echo ZONE:$z; for f in type temp mode policy trip_point_*_temp trip_point_*_type; do [ -r \"$z/$f\" ] && echo $f=$(cat \"$z/$f\"); done; done",
+    "thermal": "for z in /sys/class/thermal/thermal_zone*; do [ -d \"$z\" ] || continue; echo ZONE:$z; for f in \"$z\"/type \"$z\"/temp \"$z\"/mode \"$z\"/policy \"$z\"/trip_point_*_temp \"$z\"/trip_point_*_type; do [ -r \"$f\" ] && echo \"${f##*/}=$(cat \"$f\")\"; done; done",
     "cooling": "for z in /sys/class/thermal/cooling_device*; do [ -d \"$z\" ] || continue; echo DEVICE:$z; for f in type cur_state max_state; do [ -r \"$z/$f\" ] && echo $f=$(cat \"$z/$f\"); done; done",
     "cpufreq": r"find /sys/devices/system/cpu -path '*cpufreq*' -type f \( -name 'scaling_cur_freq' -o -name 'scaling_min_freq' -o -name 'scaling_max_freq' -o -name 'cpuinfo_min_freq' -o -name 'cpuinfo_max_freq' -o -name 'scaling_governor' -o -name 'time_in_state' \) -exec sh -c 'echo FILE:$1; cat \"$1\"' _ {} \; 2>/dev/null",
     "kernel_thermal": "dmesg 2>/dev/null | grep -Ei 'thermal|thrott|overheat|temperature|cooling|cpufreq|tsens' | tail -n 300",
@@ -81,7 +81,7 @@ READ_ONLY_COMMANDS: dict[str, str] = {
 @dataclass(frozen=True, slots=True)
 class SshCredentials:
     username: str
-    password: str | None = None
+    password: str | None = field(default=None, repr=False)
     key_filename: str | None = None
 
 

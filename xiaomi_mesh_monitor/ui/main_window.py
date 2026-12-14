@@ -5,12 +5,14 @@ import inspect
 import ipaddress
 import json
 import logging
+import shutil
 import subprocess
 import threading
 import uuid
 import webbrowser
 from collections.abc import Callable
 from concurrent.futures import Future
+from concurrent.futures import wait as wait_futures
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,7 @@ import pyqtgraph as pg
 from PySide6.QtCore import QObject, QSettings, QTimer, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
@@ -131,6 +134,8 @@ class Bridge(QObject):
             pending = tuple(self._futures)
         for future in pending:
             future.cancel()
+        if pending:
+            wait_futures(pending, timeout=2.5)
         try:
             close_result = asyncio.run_coroutine_threadsafe(
                 self._execute(self.service.close), self.loop
@@ -153,21 +158,38 @@ class MainWindow(FluentWindow):
         self.bridge.failed.connect(self._operation_failed)
         self.state: Any = None
         self.busy = False
+        self._queued_action: tuple[str, Callable[[], None]] | None = None
+        self._recent_failures: list[str] = []
         self.active_test: tuple[str, str] | None = None
         self.pending_ssh_ip: str | None = None
         self.history: dict[str, list[tuple[float, float]]] = {}
         self.history_loaded = False
+        self._history_window_seconds = 300
         self.settings = QSettings("Gui1Kk", "XiaomiMeshMonitor")
 
         self.setWindowTitle("Xiaomi Mesh Monitor")
         self.resize(1360, 860)
         self.setMicaEffectEnabled(True)
         self._build_ui()
+        self._preload_persisted_history()
 
         self.refresh_timer = QTimer(self)
         self.refresh_timer.setInterval(5_000)
         self.refresh_timer.timeout.connect(self.refresh)
         QTimer.singleShot(100, self.startup)
+
+    def _preload_persisted_history(self) -> None:
+        loader = getattr(self.service, "history_rows", None)
+        if not callable(loader):
+            return
+        try:
+            rows = loader(hours=24)
+        except Exception:  # noqa: BLE001 - best-effort initial history restore
+            return
+        if rows:
+            self._load_persisted_history(rows)
+            self.history_loaded = True
+            self._draw_history(self._history_window_seconds)
 
     def statusBar(self) -> StatusLine:
         return self.status_line
@@ -260,7 +282,9 @@ class MainWindow(FluentWindow):
             ("24 h", 86400),
         ):
             button = PushButton(label)
-            button.clicked.connect(lambda _checked=False, s=seconds: self._draw_history(s))
+            button.clicked.connect(
+                lambda _checked=False, s=seconds: self._select_history_window(s)
+            )
             intervals.addWidget(button)
         intervals.addStretch()
         layout.addLayout(intervals)
@@ -299,11 +323,13 @@ class MainWindow(FluentWindow):
         self.network_table = TableWidget()
         self.network_table.setColumnCount(2)
         self.network_table.setHorizontalHeaderLabels(["Network field", "Value"])
+        self.network_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.router_table = TableWidget()
         self.router_table.setColumnCount(8)
         self.router_table.setHorizontalHeaderLabels(
             ["IP", "Role", "Model", "Firmware", "HTTP", "HTTPS", "SSH", "Telnet"]
         )
+        self.router_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         splitter.addWidget(self.network_table)
         splitter.addWidget(self.router_table)
         splitter.setSizes([400, 800])
@@ -380,8 +406,26 @@ class MainWindow(FluentWindow):
         layout.addStretch()
         return page
 
+    def _run_or_queue(self, label: str, callback: Callable[[], None]) -> None:
+        if self.busy:
+            if hasattr(self, "_queued_action"):
+                self._queued_action = (label, callback)
+                self.statusBar().showMessage(f"Busy — queued {label} to run next…")
+            return
+        callback()
+
+    def _drain_queued_action(self) -> None:
+        if not hasattr(self, "_queued_action"):
+            return
+        if self.busy or self._queued_action is None:
+            return
+        _label, callback = self._queued_action
+        self._queued_action = None
+        QTimer.singleShot(0, callback)
+
     def startup(self, manual_hosts: tuple[str, ...] = ()) -> None:
         if self.busy:
+            MainWindow._run_or_queue(self, "network rescan", lambda: self.startup(manual_hosts))
             return
         self._set_busy(True, "Discovering local network and Xiaomi routers…")
         self.bridge.submit("startup", lambda: self.service.startup(manual_hosts=manual_hosts))
@@ -408,6 +452,7 @@ class MainWindow(FluentWindow):
 
     def refresh_mesh(self) -> None:
         if self.busy:
+            MainWindow._run_or_queue(self, "mesh refresh", self.refresh_mesh)
             return
         self._set_busy(True, "Refreshing Mesh topology…")
         operation = getattr(self.service, "refresh_mesh", self.service.refresh)
@@ -415,6 +460,7 @@ class MainWindow(FluentWindow):
 
     def test_read_only_endpoints(self) -> None:
         if self.busy:
+            MainWindow._run_or_queue(self, "endpoint test", self.test_read_only_endpoints)
             return
         self._set_busy(True, "Testing audited read-only endpoint allowlist…")
         self.bridge.submit("test_endpoints", self.service.test_read_only_endpoints)
@@ -468,6 +514,7 @@ class MainWindow(FluentWindow):
         self._set_busy(False, f"{operation.capitalize()} completed")
         if operation == "test_endpoints":
             self.diagnostics_text.setPlainText(json.dumps(result, default=str, indent=2))
+            self._drain_queued_action()
             return
         if result is not None:
             self.state = result
@@ -478,21 +525,23 @@ class MainWindow(FluentWindow):
             rows = getattr(self.service, "history_rows", lambda **_kwargs: [])(hours=24)
             self._load_persisted_history(rows)
             self.history_loaded = True
-            self._draw_history(300)
-        if operation == "authenticate":
+            self._draw_history(self._history_window_seconds)
+        if operation == "authenticate" and result is None:
             QTimer.singleShot(0, self.refresh)
         if operation == "startup" and not self.refresh_timer.isActive():
             self.refresh_timer.start()
+        self._drain_queued_action()
 
     def _operation_failed(self, operation: str, message: str) -> None:
         self._set_busy(False, f"{operation.capitalize()} failed: {message}")
         if operation in {"ssh_fingerprint", "ssh_collect"}:
             self.pending_ssh_ip = None
-        self.diagnostics_text.appendPlainText(
-            f"{datetime.now(UTC).isoformat()} {operation}: {message}"
-        )
+        entry = f"{datetime.now(UTC).isoformat()} {operation}: {message}"
+        self._recent_failures = [*self._recent_failures[-19:], entry]
+        self.diagnostics_text.appendPlainText(entry)
         if operation == "startup" and not self.refresh_timer.isActive():
             self.refresh_timer.start()
+        self._drain_queued_action()
 
     def _render_state(self) -> None:
         state = as_mapping(self.state)
@@ -548,7 +597,7 @@ class MainWindow(FluentWindow):
         self.dashboard_layout.addStretch()
         self._render_diagnostics(network, routers, state.get("diagnostics"))
         self._record_internet_history(network)
-        self._draw_history(300)
+        self._draw_history(self._history_window_seconds)
         self._evaluate_alerts(routers)
         if self.active_test:
             session, label = self.active_test
@@ -585,7 +634,11 @@ class MainWindow(FluentWindow):
         details = getattr(self.service, "diagnostic_details", dict)()
         self.diagnostics_text.setPlainText(
             json.dumps(
-                {"messages": diagnostics or (), "service": details},
+                {
+                    "messages": diagnostics or (),
+                    "recent_failures": self._recent_failures,
+                    "service": details,
+                },
                 default=str,
                 indent=2,
             )
@@ -597,7 +650,7 @@ class MainWindow(FluentWindow):
         now = datetime.now(UTC).timestamp()
         for metric, paths in HISTORY_METRICS.items():
             value = canonical_cpu_load_percent(data) if metric == "cpu_load" else nested(data, *paths)
-            if isinstance(value, (int, float)):
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
                 self._append_history(f"{ip} {metric}", now, float(value))
 
     def _record_internet_history(self, network: dict[str, Any]) -> None:
@@ -605,7 +658,7 @@ class MainWindow(FluentWindow):
         now = datetime.now(UTC).timestamp()
         for name in ("ping_ms", "packet_loss_percent", "jitter_ms", "http_response_ms"):
             value = metrics.get(name)
-            if isinstance(value, (int, float)):
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
                 self._append_history(f"Internet {name}", now, float(value))
 
     def _load_persisted_history(self, rows: list[dict[str, Any]]) -> None:
@@ -622,8 +675,12 @@ class MainWindow(FluentWindow):
                     if metric == "cpu_load"
                     else nested(data, *paths)
                 )
-                if isinstance(value, (int, float)):
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
                     self._append_history(f"{ip} {metric}", timestamp, float(value))
+
+    def _select_history_window(self, seconds: int) -> None:
+        self._history_window_seconds = max(60, int(seconds))
+        self._draw_history(self._history_window_seconds)
 
     def _append_history(self, name: str, timestamp: float, value: float) -> None:
         series = self.history.setdefault(name, [])
@@ -649,6 +706,10 @@ class MainWindow(FluentWindow):
                 )
 
     def _save_alert_settings(self) -> None:
+        warning_temp = self.alert_controls["temperature_warning"].value()
+        critical_temp = self.alert_controls["temperature_critical"].value()
+        if warning_temp > critical_temp:
+            self.alert_controls["temperature_critical"].setValue(warning_temp)
         self.settings.setValue("alerts/enabled", self.alerts_enabled.isChecked())
         for key, control in self.alert_controls.items():
             self.settings.setValue(f"alerts/{key}", control.value())
@@ -662,22 +723,29 @@ class MainWindow(FluentWindow):
             ip = str(nested(data, "identity.ip", "ip") or "unknown")
             if data.get("online") is False:
                 alerts.append(f"{ip}: offline")
-            thermal = str(nested(data, "thermal.status", "thermal_status") or "")
+            raw_thermal = nested(data, "thermal.status", "thermal_status")
+            thermal = str(getattr(raw_thermal, "value", raw_thermal) or "")
             if "THROTTLING" in thermal.upper():
                 alerts.append(f"{ip}: {thermal}")
             if not self.alerts_enabled.isChecked():
                 continue
             metrics = as_mapping(data.get("metrics"))
+            temp_val = metrics.get("temperature_c")
+            crit_threshold = self.alert_controls["temperature_critical"].value()
+            warn_threshold = self.alert_controls["temperature_warning"].value()
+            if isinstance(temp_val, (int, float)) and not isinstance(temp_val, bool):
+                if temp_val >= crit_threshold:
+                    alerts.append(f"{ip}: temperature_critical={temp_val:.1f} (threshold {crit_threshold:.1f})")
+                elif temp_val >= warn_threshold:
+                    alerts.append(f"{ip}: temperature_warning={temp_val:.1f} (threshold {warn_threshold:.1f})")
             candidates = (
-                ("temperature_warning", metrics.get("temperature_c"), ">="),
-                ("temperature_critical", metrics.get("temperature_c"), ">="),
                 ("cpu_load", canonical_cpu_load_percent(data), ">="),
                 ("ram_usage", metrics.get("memory_usage_percent"), ">="),
                 ("packet_loss", metrics.get("packet_loss_percent"), ">="),
                 ("mesh_rssi", metrics.get("mesh_rssi", metrics.get("rssi")), "<="),
             )
             for key, value, operation in candidates:
-                if not isinstance(value, (int, float)):
+                if not isinstance(value, (int, float)) or isinstance(value, bool):
                     continue
                 threshold = self.alert_controls[key].value()
                 triggered = value >= threshold if operation == ">=" else value <= threshold
@@ -686,29 +754,80 @@ class MainWindow(FluentWindow):
         if alerts:
             self.statusBar().showMessage(" | ".join(alerts[:4]))
 
+    @staticmethod
+    def _validated_private_ip(ip: str) -> str | None:
+        try:
+            addr = ipaddress.ip_address(ip.strip())
+        except ValueError:
+            return None
+        if not isinstance(addr, ipaddress.IPv4Address) or not addr.is_private or addr.is_link_local:
+            return None
+        return str(addr)
+
+    def _router_web_scheme(self, ip: str) -> str:
+        routers = as_mapping(self.state).get("routers") or ()
+        for router in routers:
+            data = as_mapping(router)
+            if nested(data, "identity.ip", "ip") == ip:
+                ports = as_mapping(data.get("ports"))
+                p80 = str(getattr(ports.get(80, ports.get("80")), "value", ports.get(80, ""))).upper()
+                p443 = str(getattr(ports.get(443, ports.get("443")), "value", ports.get(443, ""))).upper()
+                if p80 != "OPEN" and p443 == "OPEN":
+                    return "https"
+        return "http"
+
     def open_web(self, ip: str) -> None:
-        if ip:
-            webbrowser.open(f"http://{ip}")
+        safe_ip = self._validated_private_ip(ip)
+        if not safe_ip:
+            QMessageBox.warning(self, "Invalid router address", "Router IP must be a private IPv4 address.")
+            return
+        scheme = self._router_web_scheme(safe_ip)
+        webbrowser.open(f"{scheme}://{safe_ip}")
 
     def open_ssh(self, ip: str) -> None:
-        if ip:
-            self._open_terminal(["ssh", f"root@{ip}"])
+        safe_ip = self._validated_private_ip(ip)
+        if not safe_ip:
+            QMessageBox.warning(self, "Invalid router address", "Router IP must be a private IPv4 address.")
+            return
+        self._open_terminal(["ssh", f"root@{safe_ip}"])
 
     def start_ssh_collection(self, ip: str) -> None:
-        if self.busy or not ip:
+        safe_ip = self._validated_private_ip(ip)
+        if not safe_ip:
             return
-        self.pending_ssh_ip = ip
-        self._set_busy(True, f"Reading SSH host fingerprint from {ip}…")
-        self.bridge.submit("ssh_fingerprint", lambda: self.service.ssh_fingerprint(ip))
+        if self.busy:
+            MainWindow._run_or_queue(
+                self, f"SSH collection ({safe_ip})", lambda: self.start_ssh_collection(safe_ip)
+            )
+            return
+        self.pending_ssh_ip = safe_ip
+        self._set_busy(True, f"Reading SSH host fingerprint from {safe_ip}…")
+        self.bridge.submit("ssh_fingerprint", lambda: self.service.ssh_fingerprint(safe_ip))
 
     def open_telnet(self, ip: str) -> None:
-        if ip:
-            self._open_terminal(["telnet", ip])
+        safe_ip = self._validated_private_ip(ip)
+        if not safe_ip:
+            QMessageBox.warning(self, "Invalid router address", "Router IP must be a private IPv4 address.")
+            return
+        if shutil.which("telnet") is None:
+            QMessageBox.warning(
+                self,
+                "Telnet client unavailable",
+                "The Windows Telnet client ('telnet') is not installed on this system.",
+            )
+            return
+        self._open_terminal(["telnet", safe_ip])
 
     @staticmethod
     def _open_terminal(command: list[str]) -> None:
+        wt_path = shutil.which("wt.exe")
+        if wt_path:
+            args = [wt_path, "new-tab", *command]
+        else:
+            cmd_path = shutil.which("cmd.exe") or "cmd.exe"
+            args = [cmd_path, "/k", *command]
         try:
-            subprocess.Popen(["wt.exe", "new-tab", *command], close_fds=True)
+            subprocess.Popen(args, close_fds=True)
         except OSError as exc:
             QMessageBox.warning(None, "Terminal unavailable", str(exc))
 
@@ -731,6 +850,7 @@ class MainWindow(FluentWindow):
 
     def authenticate(self, ip: str) -> None:
         if self.busy:
+            MainWindow._run_or_queue(self, f"login ({ip})", lambda: self.authenticate(ip))
             return
         # QInputDialog runs a nested event loop, so lock refresh/rescan before
         # opening it rather than only after the user submits credentials.
@@ -744,12 +864,14 @@ class MainWindow(FluentWindow):
             )
         except BaseException:
             self._set_busy(False, "Authentication cancelled")
+            MainWindow._drain_queued_action(self)
             raise
         if accepted and password:
             self._set_busy(True, f"Authenticating {ip}…")
             self.bridge.submit("authenticate", lambda: self.service.reauthenticate(ip, password))
         else:
             self._set_busy(False, "Authentication cancelled")
+            MainWindow._drain_queued_action(self)
 
     def _reauthenticate_selected(self) -> None:
         row = self.router_table.currentRow()
@@ -759,9 +881,17 @@ class MainWindow(FluentWindow):
         self.authenticate(self.router_table.item(row, 0).text())
 
     def export(self, fmt: str) -> None:
+        filters = {
+            "json": "JSON files (*.json)",
+            "csv": "CSV files (*.csv)",
+            "txt": "Text files (*.txt)",
+        }
         suggested = export_dir() / f"diagnostic-{datetime.now(UTC):%Y%m%d-%H%M%S}.{fmt}"
         selected, _filter = QFileDialog.getSaveFileName(
-            self, "Export sanitized diagnostics", str(suggested)
+            self,
+            "Export sanitized diagnostics",
+            str(suggested),
+            filters.get(fmt.lower(), "All files (*)"),
         )
         if selected:
             try:

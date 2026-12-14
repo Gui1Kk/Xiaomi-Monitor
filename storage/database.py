@@ -15,10 +15,20 @@ from pathlib import Path
 from typing import Any
 
 _SENSITIVE_KEY = re.compile(
-    r"password|passwd|(?:^|_)pwd(?:$|_)|psk|credential|stok|token|cookie|secret|authorization|private.?key",
+    r"password|passwd|(?:^|_)pwd(?:$|_)|wifipwd|passphrase|psk|credential|stok|token|cookie|sysauth|nonce|encrypt_?key|challenge|secret|authorization|private.?key",
     re.IGNORECASE,
 )
-_STOK_IN_TEXT = re.compile(r"(?i)([;/]stok=)[^/;?\s]+")
+_STOK_IN_TEXT = re.compile(r"(?i)([;/?&]stok=|\bstok=)[^/;?&\s\"'<>}]+")
+_SYSAUTH_IN_TEXT = re.compile(r"(?i)(\bsysauth=)[^;?\s\"'<>}]+")
+_AUTH_HEADER_IN_TEXT = re.compile(r"(?i)(authorization\s*:\s*bearer\s+)\S+")
+_COOKIE_HEADER_IN_TEXT = re.compile(r"(?i)(cookie\s*:\s*)[^\r\n]+")
+_KV_SECRET_IN_TEXT = re.compile(r"(?i)(\b(?:password|passwd|pwd|token)\s*[:=]\s*)[^\s;,&\"']+")
+
+
+def _csv_safe(value: Any) -> Any:
+    if isinstance(value, str) and value[:1] in {"=", "+", "-", "@", "\t", "\r"}:
+        return "'" + value
+    return value
 
 # History feeds time-series charts and exports. Raw endpoint responses (topology,
 # clients, SSH logs, and similar structures) belong only in the current in-memory
@@ -95,7 +105,11 @@ def sanitize(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [sanitize(child) for child in value]
     if isinstance(value, str):
-        return _STOK_IN_TEXT.sub(r"\1[REDACTED]", value)
+        redacted = _STOK_IN_TEXT.sub(r"\1[REDACTED]", value)
+        redacted = _SYSAUTH_IN_TEXT.sub(r"\1[REDACTED]", redacted)
+        redacted = _AUTH_HEADER_IN_TEXT.sub(r"\1[REDACTED]", redacted)
+        redacted = _COOKIE_HEADER_IN_TEXT.sub(r"\1[REDACTED]", redacted)
+        return _KV_SECRET_IN_TEXT.sub(r"\1[REDACTED]", redacted)
     if isinstance(value, datetime):
         return value.astimezone(UTC).isoformat()
     if hasattr(value, "value") and isinstance(value.value, str):
@@ -111,10 +125,30 @@ class HistoryStore:
         # The Qt facade constructs the service on the GUI thread and serializes
         # calls on one worker thread. SQLite therefore needs cross-thread access;
         # the lock also keeps the class safe if close/export race in the future.
-        self._connection = sqlite3.connect(self.path, check_same_thread=False)
         self._lock = threading.RLock()
-        self._connection.execute("PRAGMA journal_mode=WAL")
-        self._connection.execute(
+        self._connection = self._open_connection()
+
+    def _open_connection(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.path, check_same_thread=False)
+        try:
+            self._init_schema(connection)
+            return connection
+        except sqlite3.DatabaseError:
+            connection.close()
+            if self.path.exists():
+                backup = self.path.with_name(
+                    f"{self.path.name}.corrupt.{datetime.now(UTC):%Y%m%d%H%M%S}"
+                )
+                self.path.replace(backup)
+            recreated = sqlite3.connect(self.path, check_same_thread=False)
+            self._init_schema(recreated)
+            return recreated
+
+    @staticmethod
+    def _init_schema(connection: sqlite3.Connection) -> None:
+        connection.execute("PRAGMA busy_timeout=5000")
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute(
             """
             CREATE TABLE IF NOT EXISTS snapshots (
                 id INTEGER PRIMARY KEY,
@@ -128,10 +162,10 @@ class HistoryStore:
             )
             """
         )
-        self._connection.execute(
+        connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_snapshots_time_ip ON snapshots(observed_at, router_ip)"
         )
-        self._connection.commit()
+        connection.commit()
 
     def record_snapshot(self, snapshot: Any, *, observed_at: datetime | None = None) -> None:
         observed = (observed_at or datetime.now(UTC)).astimezone(UTC).isoformat()
@@ -155,7 +189,8 @@ class HistoryStore:
             self.prune()
 
     def prune(self, *, now: datetime | None = None) -> int:
-        cutoff = ((now or datetime.now(UTC)) - timedelta(hours=self.retention_hours)).isoformat()
+        reference = (now or datetime.now(UTC)).astimezone(UTC)
+        cutoff = (reference - timedelta(hours=self.retention_hours)).isoformat()
         with self._lock:
             cursor = self._connection.execute("DELETE FROM snapshots WHERE observed_at < ?", (cutoff,))
             self._connection.commit()
@@ -200,15 +235,25 @@ class HistoryStore:
             metric_names = sorted(
                 {str(name) for row in rows for name in (row.get("metrics") or {})}
             )
-            columns = ["observed_at", "router_ip", "role", "online", "thermal_status", *metric_names]
+            columns = [
+                "observed_at",
+                "router_ip",
+                "role",
+                "online",
+                "thermal_status",
+                "errors",
+                *metric_names,
+            ]
             with destination.open("w", encoding="utf-8-sig", newline="") as handle:
                 writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
                 writer.writeheader()
                 for row in rows:
-                    flat = {key: row.get(key) for key in columns[:5]}
+                    flat = {key: _csv_safe(row.get(key)) for key in columns[:5]}
+                    flat["errors"] = _csv_safe(json.dumps(row.get("errors") or [], ensure_ascii=False))
                     for name in metric_names:
                         value = row.get("metrics", {}).get(name)
-                        flat[name] = json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value
+                        cell = json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value
+                        flat[name] = _csv_safe(cell)
                     writer.writerow(flat)
         else:
             raise ValueError("format must be one of: json, csv, txt")

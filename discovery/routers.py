@@ -275,6 +275,8 @@ def classify_router(
 def _is_xiaomi_info(payload: Any) -> bool:
     if not isinstance(payload, Mapping):
         return False
+    if "code" in payload and payload.get("code") not in {None, 0, "0"}:
+        return False
     flattened: set[str] = set()
     pending: list[Any] = [payload]
     while pending:
@@ -306,6 +308,9 @@ async def probe_init_info(
                 if response.status_code != 200:
                     errors.append(f"{url}: HTTP {response.status_code}")
                     continue
+                if len(response.content) > 1_048_576:
+                    errors.append(f"{url}: response too large")
+                    continue
                 payload = response.json()
                 if not _is_xiaomi_info(payload):
                     errors.append(f"{url}: response lacks Xiaomi identity fields")
@@ -313,7 +318,7 @@ async def probe_init_info(
                 merged.update(dict(payload))
                 working.append(path)
                 selected_scheme = scheme
-            except (httpx.HTTPError, ValueError) as exc:
+            except (httpx.HTTPError, ValueError, RecursionError) as exc:
                 errors.append(f"{url}: {type(exc).__name__}")
     if not working:
         return None

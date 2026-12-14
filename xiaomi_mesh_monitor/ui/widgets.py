@@ -47,11 +47,26 @@ def nested(data: dict[str, Any], *paths: str) -> Any:
 
 
 def display(value: Any, suffix: str = "") -> str:
+    value = getattr(value, "value", value)
     if value is None or value == "":
         return "N/A"
+    if isinstance(value, bool):
+        return "Yes" if value else "No"
     if isinstance(value, float):
         value = f"{value:.2f}"
     return f"{value}{suffix}"
+
+
+def _format_frequency(value: Any) -> str:
+    if value is None or value == "" or isinstance(value, bool):
+        return "N/A"
+    if isinstance(value, (int, float)):
+        if value >= 1_000_000:
+            return f"{value / 1_000_000:.0f} MHz"
+        if value >= 1_000:
+            return f"{value / 1_000:.0f} MHz"
+        return f"{value:.0f} Hz" if isinstance(value, float) else f"{value} Hz"
+    return str(value)
 
 
 def canonical_cpu_load_percent(data: dict[str, Any]) -> float | None:
@@ -115,6 +130,9 @@ class RouterCard(ElevatedCardWidget):
         role = nested(self.data, "role", "identity.role") or "UNKNOWN"
         model = nested(self.data, "model", "identity.model", "identity.hardware") or "Xiaomi Router"
         role_text = str(getattr(role, "value", role))
+        online = self.data.get("online")
+        errors = tuple(self.data.get("errors") or ())
+        last_seen = self.data.get("last_seen")
         self.setMinimumWidth(380)
         self.setMaximumWidth(460)
 
@@ -125,7 +143,20 @@ class RouterCard(ElevatedCardWidget):
         header.addWidget(SubtitleLabel(str(model)), 0, 0)
         badge = InfoBadge.success(role_text) if role_text == "MAIN" else InfoBadge.info(role_text)
         header.addWidget(badge, 0, 1)
-        header.addWidget(CaptionLabel(ip), 1, 0)
+        state_badge = (
+            InfoBadge.success("ONLINE")
+            if online is True
+            else InfoBadge.error("OFFLINE")
+            if online is False
+            else InfoBadge.info("UNKNOWN")
+        )
+        header.addWidget(state_badge, 0, 2)
+        subtitle = ip or "N/A"
+        if errors:
+            subtitle = f"{subtitle} • {len(errors)} error(s)"
+        elif last_seen is not None:
+            subtitle = f"{subtitle} • seen"
+        header.addWidget(CaptionLabel(subtitle), 1, 0, 1, 3)
         header.setColumnStretch(0, 1)
         root.addLayout(header)
 
@@ -133,16 +164,18 @@ class RouterCard(ElevatedCardWidget):
         form.setHorizontalSpacing(24)
         form.setVerticalSpacing(6)
         for label, paths, suffix in self._fields:
-            value = (
-                canonical_cpu_load_percent(self.data)
-                if label == "CPU Load"
-                else nested(self.data, *paths)
-            )
-            form.addRow(BodyLabel(label), StrongBodyLabel(display(value, suffix)))
+            if label == "CPU Load":
+                text = display(canonical_cpu_load_percent(self.data), suffix)
+            elif label == "CPU Frequency (reported)":
+                text = _format_frequency(nested(self.data, *paths))
+            else:
+                text = display(nested(self.data, *paths), suffix)
+            form.addRow(BodyLabel(label), StrongBodyLabel(text))
         root.addLayout(form)
 
         buttons = QGridLayout()
         buttons.setSpacing(8)
+        web_available = bool(ip) and (self._port_open(80) or self._port_open(443))
         for index, (text, signal) in enumerate(
             (
                 ("Login", self.authenticate),
@@ -155,10 +188,12 @@ class RouterCard(ElevatedCardWidget):
         ):
             button = PrimaryPushButton(text) if index == 0 else PushButton(text)
             button.clicked.connect(lambda _checked=False, s=signal, host=ip: s.emit(host))
-            if text in {"SSH", "SSH collect"}:
-                button.setEnabled(self._port_open(22))
+            if text == "Open web UI":
+                button.setEnabled(web_available)
+            elif text in {"SSH", "SSH collect"}:
+                button.setEnabled(bool(ip) and self._port_open(22))
             elif text == "Telnet":
-                button.setEnabled(self._port_open(23))
+                button.setEnabled(bool(ip) and self._port_open(23))
             buttons.addWidget(button, index // 3, index % 3)
         root.addLayout(buttons)
 

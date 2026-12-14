@@ -11,9 +11,43 @@ from typing import Any
 
 import httpx
 
-from .auth import MiWifiAuthenticator
+from .auth import MiWifiAuthenticator, validate_router_base_url
 
 logger = logging.getLogger("xiaomi_mesh_monitor.api")
+
+_MAX_JSON_BYTES = 2_097_152
+
+READ_ONLY_ALLOWED_PATHS: frozenset[str] = frozenset(
+    {
+        "/api/xqsystem/init_info",
+        "/api/misystem/status",
+        "/api/xqsystem/status",
+        "/api/xqnetwork/wan_info",
+        "/api/xqnetwork/topo_graph",
+        "/api/misystem/topo_graph",
+        "/api/misystem/devicelist",
+        "/api/xqsystem/device_list",
+        "/api/xqnetwork/mode",
+        "/api/xqnetwork/wifi_connect_devices",
+        "/api/misystem/messages",
+    }
+)
+
+
+def normalize_read_only_path(path: str) -> str:
+    """Validate and normalize a MiWiFi GET endpoint against the read-only allowlist."""
+    if not isinstance(path, str) or not path.strip():
+        raise MiWifiError("endpoint path must be a non-empty string")
+    if any(marker in path for marker in ("?", "#", "..", "\\", "%")) or any(
+        ch.isspace() for ch in path
+    ):
+        raise MiWifiError("endpoint path contains disallowed characters")
+    normalized = "/" + path.lstrip("/")
+    if normalized.startswith("/cgi-bin/luci/"):
+        normalized = normalized[len("/cgi-bin/luci") :]
+    if normalized not in READ_ONLY_ALLOWED_PATHS:
+        raise MiWifiError(f"endpoint not allowed by read-only policy: {normalized}")
+    return normalized
 
 
 class MiWifiError(RuntimeError):
@@ -34,7 +68,7 @@ class MiWifiClient:
         client_mac: str | None = None,
         timeout: float = 3.0,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
+        self.base_url = validate_router_base_url(base_url)
         self.init_info = init_info
         self.timeout = timeout
         self._http = client or httpx.AsyncClient(verify=False, trust_env=False)
@@ -113,9 +147,7 @@ class MiWifiClient:
     def _authenticated_path(self, path: str) -> str:
         if self._stok is None:
             raise MiWifiError("not authenticated")
-        normalized = "/" + path.lstrip("/")
-        if normalized.startswith("/cgi-bin/luci/"):
-            normalized = normalized[len("/cgi-bin/luci") :]
+        normalized = normalize_read_only_path(path)
         return f"/cgi-bin/luci/;stok={self._stok}{normalized}"
 
     @staticmethod
@@ -132,38 +164,64 @@ class MiWifiClient:
         return False
 
     async def get_json(self, path: str, *, authenticated: bool = True) -> Mapping[str, Any]:
+        normalized_path = normalize_read_only_path(path)
         if authenticated and self._stok is None:
             observed_task = self._reauthentication_task
             await self._reauthenticate(
                 observed_task=observed_task,
                 observed_task_done=bool(observed_task and observed_task.done()),
             )
-        request_path = self._authenticated_path(path) if authenticated else "/" + path.lstrip("/")
+        request_path = (
+            self._authenticated_path(normalized_path)
+            if authenticated
+            else f"/cgi-bin/luci{normalized_path}"
+            if path.lstrip("/").startswith("cgi-bin/luci/")
+            else normalized_path
+        )
         attempted_stok = self._stok
         observed_task = self._reauthentication_task
         observed_task_done = bool(observed_task and observed_task.done())
-        response = await self._http.get(self.base_url + request_path, timeout=self.timeout)
+        try:
+            response = await self._http.get(
+                self.base_url + request_path, timeout=self.timeout, follow_redirects=False
+            )
+        except httpx.HTTPError as exc:
+            raise MiWifiError(f"request failed for {normalized_path}: {type(exc).__name__}") from None
         if authenticated and self._session_invalid(response):
             await self._reauthenticate(
                 expected_stok=attempted_stok,
                 observed_task=observed_task,
                 observed_task_done=observed_task_done,
             )
-            response = await self._http.get(
-                self.base_url + self._authenticated_path(path), timeout=self.timeout
-            )
+            try:
+                response = await self._http.get(
+                    self.base_url + self._authenticated_path(normalized_path),
+                    timeout=self.timeout,
+                    follow_redirects=False,
+                )
+            except httpx.HTTPError as exc:
+                raise MiWifiError(
+                    f"request failed for {normalized_path}: {type(exc).__name__}"
+                ) from None
         if self._session_invalid(response):
+            self._stok = None
             raise MiWifiError("authentication/session rejected")
         try:
             response.raise_for_status()
+            if len(response.content) > _MAX_JSON_BYTES:
+                raise MiWifiError(f"response too large for {normalized_path}")
             payload = response.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            raise MiWifiError(f"request failed for {path}: {type(exc).__name__}") from exc
+        except MiWifiError:
+            raise
+        except (httpx.HTTPError, ValueError, RecursionError) as exc:
+            raise MiWifiError(
+                f"request failed for {normalized_path}: {type(exc).__name__}"
+            ) from None
         if not isinstance(payload, Mapping):
-            raise MiWifiError(f"non-object JSON response for {path}")
+            raise MiWifiError(f"non-object JSON response for {normalized_path}")
         if "code" in payload and payload.get("code") not in {None, 0, "0"}:
-            raise MiWifiError(f"API returned code {payload.get('code')} for {path}")
-        logger.info("read-only API path=%s completed", path)
+            raise MiWifiError(f"API returned code {payload.get('code')} for {normalized_path}")
+        logger.info("read-only API path=%s completed", normalized_path)
         return payload
 
     async def close(self) -> None:

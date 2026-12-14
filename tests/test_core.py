@@ -242,7 +242,7 @@ def test_nonzero_api_code_is_an_endpoint_error() -> None:
                 password_provider=lambda: "password",
             )
             await client.authenticate("password")
-            await client.get_json("/api/unsupported")
+            await client.get_json("/api/xqsystem/status")
 
     with pytest.raises(MiWifiError, match="code 500"):
         run(scenario())

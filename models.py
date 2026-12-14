@@ -5,23 +5,23 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 
-class RouterRole(str, Enum):
+class RouterRole(StrEnum):
     MAIN = "MAIN"
     NODE = "NODE"
     UNKNOWN = "UNKNOWN"
 
 
-class PortStatus(str, Enum):
+class PortStatus(StrEnum):
     OPEN = "OPEN"
     CLOSED = "CLOSED"
     UNKNOWN = "FILTERED/UNKNOWN"
 
 
-class ThermalStatus(str, Enum):
+class ThermalStatus(StrEnum):
     NORMAL = "NORMAL"
     HOT = "HOT"
     POSSIBLE_THROTTLING = "POSSIBLE THROTTLING"
@@ -48,6 +48,7 @@ class NetworkContext:
     dns: tuple[str, ...] = ()
     neighbors: tuple[Neighbor, ...] = ()
     routes: tuple[Mapping[str, Any], ...] = ()
+    gateway_metrics: Mapping[str, Any | None] = field(default_factory=dict)
     internet_probe_host: str | None = None
     internet_metrics: Mapping[str, Any | None] = field(default_factory=dict)
     errors: tuple[str, ...] = ()

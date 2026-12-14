@@ -13,6 +13,7 @@ if not exist "%PYTHON_EXE%" (
 "%PYTHON_EXE%" -m pytest || exit /b 1
 rem Prevent unrelated native toolchains on PATH from contaminating bundled DLL resolution.
 set "PATH=%SystemRoot%\System32;%SystemRoot%;%SystemRoot%\System32\Wbem;%CD%\.venv312\Scripts;%CD%\.venv\Scripts"
+if exist dist\XiaomiMeshMonitorDir rmdir /s /q dist\XiaomiMeshMonitorDir
 "%PYTHON_EXE%" -m PyInstaller --noconfirm --clean XiaomiMeshMonitor.spec || exit /b 1
 echo.
 echo Build complete: %CD%\dist\XiaomiMeshMonitor.exe

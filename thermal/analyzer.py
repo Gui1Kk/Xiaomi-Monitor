@@ -4,12 +4,28 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from models import ThermalAssessment, ThermalStatus
 
 logger = logging.getLogger("xiaomi_mesh_monitor.thermal")
+
+_NEGATED_THERMAL_LOG = re.compile(
+    r"\b(?:no|not|without|never|disabled|off)\s+(?:thermal\s+)?(?:thrott\w*|overheat\w*)|"
+    r"\b(?:thrott\w*|overheat\w*)\s*[:=]?\s*(?:disabled|off|false|0)\b",
+    re.IGNORECASE,
+)
+
+
+def _first_number(metrics: Mapping[str, Any], *keys: str) -> float | None:
+    for key in keys:
+        if key in metrics and metrics.get(key) is not None:
+            value = _number(metrics.get(key))
+            if value is not None:
+                return value
+    return None
 
 
 def _number(value: Any) -> float | None:
@@ -70,14 +86,25 @@ def _thermal_context(metrics: Mapping[str, Any]) -> tuple[float | None, float | 
 def analyze_thermal(metrics: Mapping[str, Any]) -> ThermalAssessment:
     temperature, trip = _thermal_context(metrics)
     load_percent = _cpu_load_percent(metrics)
-    current = _number(metrics.get("cpu_frequency_hz") or metrics.get("scaling_cur_freq"))
-    maximum = _number(metrics.get("cpu_max_frequency_hz") or metrics.get("scaling_max_freq"))
+    current = _first_number(metrics, "cpu_frequency_hz", "scaling_cur_freq")
+    maximum = _first_number(metrics, "cpu_max_frequency_hz", "scaling_max_freq")
     ratio = current / maximum if current is not None and maximum and maximum > 0 else None
     cooling_values: Sequence[Any] = metrics.get("cooling_states") or ()
     cooling_active = any((_number(item) or 0) > 0 for item in cooling_values)
     thermal_log = metrics.get("thermal_log")
     log_text = thermal_log.lower() if isinstance(thermal_log, str) else ""
-    explicit_event = any(word in log_text for word in ("thrott", "overheat", "thermal limit", "critical temperature"))
+    cleaned_log = _NEGATED_THERMAL_LOG.sub(" ", log_text)
+    explicit_event = any(
+        word in cleaned_log for word in ("thrott", "overheat", "thermal limit", "critical temperature")
+    )
+    packet_loss = _number(metrics.get("packet_loss_percent"))
+    ping_ms = _number(metrics.get("ping_ms"))
+    jitter_ms = _number(metrics.get("jitter_ms"))
+    network_degraded = (
+        (packet_loss is not None and packet_loss >= 5.0)
+        or (ping_ms is not None and ping_ms >= 100.0)
+        or (jitter_ms is not None and jitter_ms >= 30.0)
+    )
     high_load = load_percent is not None and load_percent >= 70
     frequency_drop = ratio is not None and ratio <= 0.75
     at_trip = temperature is not None and trip is not None and temperature >= trip
@@ -96,14 +123,19 @@ def analyze_thermal(metrics: Mapping[str, Any]) -> ThermalAssessment:
         reasons.append("a cooling device reports an active state")
     if explicit_event:
         reasons.append("kernel log contains an explicit thermal/throttling event")
+    if network_degraded:
+        reasons.append("network quality shows elevated latency, jitter, or packet loss")
 
     # Confirmation requires load, frequency suppression, temperature context and
     # either active cooling or an explicit kernel event.
     if high_load and frequency_drop and (at_trip or near_trip) and (cooling_active or explicit_event):
         status = ThermalStatus.CONFIRMED
-    elif (at_trip or near_trip) and frequency_drop and (high_load or cooling_active or explicit_event):
+    elif (at_trip or near_trip) and (
+        (frequency_drop and (high_load or cooling_active or explicit_event))
+        or (high_load and (cooling_active or explicit_event))
+    ):
         status = ThermalStatus.POSSIBLE_THROTTLING
-    elif at_trip or near_trip or explicit_event:
+    elif at_trip or near_trip or (explicit_event and temperature is not None):
         status = ThermalStatus.HOT
     elif temperature is not None and trip is not None:
         status = ThermalStatus.NORMAL

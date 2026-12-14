@@ -30,3 +30,12 @@ def export_dir() -> Path:
 
 def is_frozen() -> bool:
     return bool(getattr(sys, "frozen", False))
+
+
+def resource_path(relative: str) -> Path:
+    """Resolve bundled asset path in both development and PyInstaller builds."""
+    if is_frozen():
+        base = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    else:
+        base = Path(__file__).resolve().parents[2]
+    return base / relative

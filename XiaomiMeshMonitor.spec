@@ -4,12 +4,14 @@ a = Analysis(
     ["launcher.py"],
     pathex=["."],
     binaries=[],
-    datas=[],
+    datas=[("assets/app_icon.ico", "assets")],
     hiddenimports=[
         "PySide6.QtCore",
         "PySide6.QtGui",
         "PySide6.QtWidgets",
         "pyqtgraph",
+        "numpy",
+        "platformdirs",
         "qfluentwidgets",
         "qframelesswindow",
         "paramiko",
@@ -40,6 +42,7 @@ exe = EXE(
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
+    icon="assets/app_icon.ico",
     codesign_identity=None,
     entitlements_file=None,
 )

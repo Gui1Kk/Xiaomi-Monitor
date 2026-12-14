@@ -101,12 +101,23 @@ def _as_list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else [value]
 
 
+def _is_private_ipv4(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        addr = ipaddress.ip_address(value.strip())
+    except ValueError:
+        return False
+    return isinstance(addr, ipaddress.IPv4Address) and addr.is_private and not addr.is_link_local
+
+
 def _windows_details(runner: Runner, timeout: float) -> dict[str, Any]:
     script = (
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
         "$cfg=Get-NetIPConfiguration | Where-Object {$_.IPv4Address -and $_.NetAdapter.Status -eq 'Up'};"
         "$routes=Get-NetRoute -AddressFamily IPv4 | Select-Object DestinationPrefix,NextHop,InterfaceAlias,RouteMetric,InterfaceMetric;"
         "$neighbors=Get-NetNeighbor -AddressFamily IPv4 | Where-Object {$_.IPAddress -notlike '224.*'} | "
-        "Select-Object IPAddress,LinkLayerAddress,State,InterfaceAlias;"
+        "Select-Object IPAddress,LinkLayerAddress,@{N='State';E={$_.State.ToString()}},InterfaceAlias;"
         "[pscustomobject]@{Config=$cfg | ForEach-Object {[pscustomobject]@{Alias=$_.InterfaceAlias;"
         "IPv4=$_.IPv4Address.IPAddress;Prefix=$_.IPv4Address.PrefixLength;Gateway=$_.IPv4DefaultGateway.NextHop;"
         "DNS=$_.DNSServer.ServerAddresses}};Routes=$routes;Neighbors=$neighbors}|ConvertTo-Json -Depth 6 -Compress"
@@ -124,8 +135,10 @@ def _windows_details(runner: Runner, timeout: float) -> dict[str, Any]:
         if route.get("DestinationPrefix") == "0.0.0.0/0" and route.get("NextHop")
     ]
     default_routes.sort(
-        key=lambda route: int(route.get("RouteMetric") or 0)
-        + int(route.get("InterfaceMetric") or 0)
+        key=lambda route: (
+            not _is_private_ipv4(route.get("NextHop")),
+            int(route.get("RouteMetric") or 0) + int(route.get("InterfaceMetric") or 0),
+        )
     )
     preferred_alias = default_routes[0].get("InterfaceAlias") if default_routes else None
     chosen = next(
@@ -136,13 +149,18 @@ def _windows_details(runner: Runner, timeout: float) -> dict[str, Any]:
 
 
 def _portable_gateway(runner: Runner, timeout: float) -> str | None:
-    commands = (["ip", "route", "show", "default"], ["route", "-n"])
+    if platform.system() == "Windows":
+        commands: tuple[list[str], ...] = (["route", "print", "-4"],)
+        pattern = re.compile(r"^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+([0-9.]+)", re.MULTILINE)
+    else:
+        commands = (["ip", "route", "show", "default"], ["route", "-n"])
+        pattern = re.compile(r"(?:default\s+via|^0\.0\.0\.0\s+)\s*([0-9.]+)", re.MULTILINE)
     for command in commands:
         try:
             result = runner(list(command), timeout)
         except (OSError, subprocess.SubprocessError):
             continue
-        match = re.search(r"(?:default\s+via|^0\.0\.0\.0\s+)\s*([0-9.]+)", result.stdout, re.MULTILINE)
+        match = pattern.search(result.stdout)
         if match:
             return match.group(1)
     return None
@@ -199,7 +217,7 @@ def discover_network(*, runner: Runner = _run, timeout: float = 4.0) -> NetworkC
                 Neighbor(
                     ip=str(item.get("IPAddress")),
                     mac=(str(item.get("LinkLayerAddress")).replace("-", ":").lower() if item.get("LinkLayerAddress") else None),
-                    state=item.get("State"),
+                    state=(str(item.get("State")) if item.get("State") is not None else None),
                     interface=item.get("InterfaceAlias"),
                 )
                 for item in details["neighbors"]

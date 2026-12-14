@@ -31,23 +31,8 @@ from ssh import (
     normalize_ssh_metrics,
 )
 from storage import HistoryStore, sanitize
+from storage.database import _csv_safe
 from thermal import analyze_thermal
-
-
-def _deep_value(data: Mapping[str, Any], *keys: str) -> Any | None:
-    wanted = {key.lower() for key in keys}
-    stack: list[Any] = [data]
-    while stack:
-        current = stack.pop()
-        if isinstance(current, Mapping):
-            for key, value in current.items():
-                if str(key).lower() in wanted and value not in (None, ""):
-                    return value
-                if isinstance(value, (Mapping, list)):
-                    stack.append(value)
-        elif isinstance(current, list):
-            stack.extend(current)
-    return None
 
 
 def extract_identity(info: Mapping[str, Any]) -> dict[str, str | None]:
@@ -117,14 +102,26 @@ class MonitorService:
         self._closing = False
         self._external = ExternalMetricsCollector(timeout=request_timeout)
 
+    async def _collect_gateway_metrics(
+        self, network: NetworkContext
+    ) -> dict[str, Any | None]:
+        if not network.gateway:
+            return {}
+        try:
+            return await self._external.collect(network.gateway)
+        except ValueError:
+            return {}
+
     async def startup(self, manual_hosts: tuple[str, ...] = ()) -> MonitorState:
         network = await asyncio.to_thread(discover_network)
-        discoveries, internet = await asyncio.gather(
+        discoveries, gateway_metrics, internet = await asyncio.gather(
             discover_routers(network, timeout=self.discovery_timeout, manual_hosts=manual_hosts),
+            self._collect_gateway_metrics(network),
             self._external.collect(self.internet_probe_host),
         )
         network = replace(
             network,
+            gateway_metrics=gateway_metrics,
             internet_probe_host=self.internet_probe_host,
             internet_metrics=internet,
         )
@@ -180,7 +177,7 @@ class MonitorService:
         self, discovery: RouterDiscovery, network: NetworkContext
     ) -> RouterSnapshot:
         ports, external = await asyncio.gather(
-            probe_ports(discovery.ip, timeout=self.discovery_timeout),
+            probe_ports(discovery.ip, timeout=max(self.discovery_timeout, 2.5)),
             self._external.collect(discovery.ip),
         )
         mac = next((neighbor.mac for neighbor in network.neighbors if neighbor.ip == discovery.ip), None)
@@ -246,17 +243,47 @@ class MonitorService:
                 self._clients[ip] = client
 
     async def refresh(self, passwords: Mapping[str, str] | None = None) -> MonitorState:
+        auth_errors: dict[str, str] = {}
         for ip, password in (passwords or {}).items():
             if ip in self._discoveries:
-                await self.reauthenticate(ip, password)
-        refreshed_result = await asyncio.gather(
-            *(self._refresh_one(item) for item in self.state.routers),
+                try:
+                    await self.reauthenticate(ip, password)
+                except Exception as exc:  # noqa: BLE001 - isolate auth failure per router
+                    auth_errors[ip] = f"auth: {type(exc).__name__}: {exc}"
+        router_tasks = [self._refresh_one(item) for item in self.state.routers]
+        results = await asyncio.gather(
+            *router_tasks,
+            self._collect_gateway_metrics(self.state.network),
             self._external.collect(self.internet_probe_host),
+            return_exceptions=True,
         )
-        refreshed = refreshed_result[:-1]
-        internet = refreshed_result[-1]
+        gateway_raw = results[-2]
+        internet_raw = results[-1]
+        gateway_metrics = gateway_raw if isinstance(gateway_raw, dict) else self.state.network.gateway_metrics
+        internet = internet_raw if isinstance(internet_raw, dict) else self.state.network.internet_metrics
+        refreshed: list[RouterSnapshot] = []
+        for previous, outcome in zip(self.state.routers, results[:-2], strict=True):
+            if isinstance(outcome, BaseException):
+                if isinstance(outcome, asyncio.CancelledError):
+                    raise outcome
+                err = f"refresh: {type(outcome).__name__}: {outcome}"
+                refreshed.append(
+                    replace(
+                        previous,
+                        online=False,
+                        errors=tuple(dict.fromkeys((*previous.errors, err))),
+                    )
+                )
+            else:
+                if previous.ip in auth_errors:
+                    outcome = replace(
+                        outcome,
+                        errors=tuple(dict.fromkeys((*outcome.errors, auth_errors[previous.ip]))),
+                    )
+                refreshed.append(outcome)
         network = replace(
             self.state.network,
+            gateway_metrics=gateway_metrics,
             internet_probe_host=self.internet_probe_host,
             internet_metrics=internet,
         )
@@ -571,6 +598,7 @@ class MonitorService:
                 "role",
                 "online",
                 "thermal_status",
+                "errors",
                 *metric_names,
             ]
             with destination.open("w", encoding="utf-8-sig", newline="") as handle:
@@ -579,22 +607,26 @@ class MonitorService:
                 for row in history:
                     identity = identities.get(str(row.get("router_ip")), {})
                     flat = {
-                        "observed_at": row.get("observed_at"),
-                        "router_ip": row.get("router_ip"),
-                        "model": identity.get("model"),
-                        "hardware": identity.get("hardware"),
-                        "firmware": identity.get("firmware"),
-                        "role": row.get("role"),
+                        "observed_at": _csv_safe(row.get("observed_at")),
+                        "router_ip": _csv_safe(row.get("router_ip")),
+                        "model": _csv_safe(identity.get("model")),
+                        "hardware": _csv_safe(identity.get("hardware")),
+                        "firmware": _csv_safe(identity.get("firmware")),
+                        "role": _csv_safe(row.get("role")),
                         "online": row.get("online"),
-                        "thermal_status": row.get("thermal_status"),
+                        "thermal_status": _csv_safe(row.get("thermal_status")),
+                        "errors": _csv_safe(
+                            json.dumps(row.get("errors") or [], ensure_ascii=False)
+                        ),
                     }
                     for name in metric_names:
                         value = (row.get("metrics") or {}).get(name)
-                        flat[name] = (
+                        cell = (
                             json.dumps(value, ensure_ascii=False)
                             if isinstance(value, (dict, list))
                             else value
                         )
+                        flat[name] = _csv_safe(cell)
                     writer.writerow(flat)
         else:
             raise ValueError("format must be one of: json, csv, txt")

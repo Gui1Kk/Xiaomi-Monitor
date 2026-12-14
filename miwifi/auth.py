@@ -4,25 +4,57 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import re
 import secrets
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
-from enum import Enum
+from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
 
-class AuthAlgorithm(str, Enum):
+class AuthAlgorithm(StrEnum):
     SHA1 = "sha1"
     SHA256 = "sha256"
 
 
 class AuthenticationError(RuntimeError):
     pass
+
+
+def validate_router_base_url(base_url: str) -> str:
+    """Ensure MiWiFi client targets only HTTP(S) LAN/local router endpoints."""
+    cleaned = base_url.strip().rstrip("/")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("base_url must be a valid http or https URL")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("base_url must not contain credentials, queries, or fragments")
+    if parsed.path not in {"", "/"}:
+        raise ValueError("base_url must not contain a base path")
+    host = parsed.hostname
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        # Allow bare local test hostnames (e.g. "router") but reject external domains.
+        if "." in host and not host.endswith(".local"):
+            raise ValueError("base_url hostname must be a local/private router address") from None
+    else:
+        if (
+            not isinstance(ip, ipaddress.IPv4Address)
+            or not ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_unspecified
+        ):
+            raise ValueError("base_url IP must be a private LAN IPv4 address")
+    return cleaned
 
 
 def _local_client_mac() -> str:
@@ -43,7 +75,13 @@ def expected_algorithm(init_info: Mapping[str, Any]) -> AuthAlgorithm:
     value: Any = init_info.get("newEncryptMode")
     if value is None and isinstance(init_info.get("data"), Mapping):
         value = init_info["data"].get("newEncryptMode")
-    return AuthAlgorithm.SHA256 if value in (1, "1", True, "true") else AuthAlgorithm.SHA1
+    if isinstance(value, bool):
+        return AuthAlgorithm.SHA256 if value else AuthAlgorithm.SHA1
+    if isinstance(value, int):
+        return AuthAlgorithm.SHA256 if value == 1 else AuthAlgorithm.SHA1
+    if isinstance(value, str) and value.strip().lower() in {"1", "true"}:
+        return AuthAlgorithm.SHA256
+    return AuthAlgorithm.SHA1
 
 
 def _deep_find(data: Mapping[str, Any], names: set[str]) -> str | None:
@@ -63,7 +101,7 @@ def _deep_find(data: Mapping[str, Any], names: set[str]) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class AuthResult:
-    stok: str
+    stok: str = field(repr=False)
     algorithm: AuthAlgorithm
 
 
@@ -85,7 +123,7 @@ class MiWifiAuthenticator:
         client_mac_provider: Callable[[], str] = _local_client_mac,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
+        self.base_url = validate_router_base_url(base_url)
         self.timeout = timeout
         self._client = client
         self._client_mac_provider = client_mac_provider
@@ -98,7 +136,7 @@ class MiWifiAuthenticator:
         client = self._client or httpx.AsyncClient(verify=False, trust_env=False)
         owns_client = self._client is None
         patterns = {
-            "key": r"(?:['\"]?key['\"]?\s*[:=]\s*['\"])([^'\"]+)",
+            "key": r"(?:(?<![A-Za-z0-9_])['\"]?key['\"]?\s*[:=]\s*['\"])([^'\"]+)",
         }
         request_error: httpx.HTTPError | None = None
         try:
@@ -107,7 +145,9 @@ class MiWifiAuthenticator:
             # Redirects remain disabled so credentials can never leave the router.
             for path in ("/", "/cgi-bin/luci/web"):
                 try:
-                    response = await client.get(self.base_url + path, timeout=self.timeout)
+                    response = await client.get(
+                        self.base_url + path, timeout=self.timeout, follow_redirects=False
+                    )
                     response.raise_for_status()
                 except httpx.HTTPError as exc:
                     request_error = exc
@@ -122,7 +162,7 @@ class MiWifiAuthenticator:
         if request_error is not None:
             raise AuthenticationError(
                 f"could not obtain login challenge: {type(request_error).__name__}"
-            ) from request_error
+            ) from None
         raise AuthenticationError("firmware did not expose a usable login challenge")
 
     async def authenticate(self, password: str, init_info: Mapping[str, Any]) -> AuthResult:
@@ -169,23 +209,29 @@ class MiWifiAuthenticator:
         # Keeping one POST per algorithm guarantees a maximum of two login tries.
         path = "/cgi-bin/luci/api/xqsystem/login"
         try:
-            response = await client.post(self.base_url + path, data=payload, timeout=self.timeout)
-        except httpx.HTTPError as exc:
+            response = await client.post(
+                self.base_url + path, data=payload, timeout=self.timeout, follow_redirects=False
+            )
+        except httpx.TimeoutException as exc:
             # A timeout may happen after the router accepted the request.
             # Do not send an alternate login attempt unless the firmware
             # explicitly rejected the first algorithm.
-            raise AuthenticationError(f"login transport failed: {type(exc).__name__}") from exc
+            raise AuthenticationError(f"login transport timed out: {type(exc).__name__}") from None
+        except httpx.HTTPError as exc:
+            raise AuthenticationError(f"login transport failed: {type(exc).__name__}") from None
+        if response.status_code == 404:
+            raise AuthenticationError("login endpoint missing (HTTP 404)")
         if response.status_code in {401, 403}:
             return _AttemptOutcome()
         try:
             response.raise_for_status()
-        except httpx.HTTPError as exc:
+        except httpx.HTTPError:
             raise AuthenticationError(
                 f"login endpoint failed: HTTP {response.status_code}"
-            ) from exc
+            ) from None
         try:
             body = response.json()
-        except ValueError:
+        except (ValueError, RecursionError):
             body = {}
         if isinstance(body, Mapping):
             code = body.get("code")
@@ -197,6 +243,6 @@ class MiWifiAuthenticator:
                 raise AuthenticationError(f"login endpoint returned code {code}")
         token = _deep_find(body, {"token", "stok"}) if isinstance(body, Mapping) else None
         if not token:
-            match = re.search(r"[;/]stok=([^/;?]+)", response.text)
+            match = re.search(r"[;/]stok=([^/;?\"'\s<>}]+)", response.text)
             token = match.group(1) if match else None
         return _AttemptOutcome(token=token)
