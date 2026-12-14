@@ -14,6 +14,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from collectors.api import normalize_cpu_load_percent
+
 
 def as_mapping(value: Any) -> dict[str, Any]:
     if value is None:
@@ -50,9 +52,17 @@ def display(value: Any, suffix: str = "") -> str:
     return f"{value}{suffix}"
 
 
+def canonical_cpu_load_percent(data: dict[str, Any]) -> float | None:
+    explicit_percent = nested(data, "metrics.cpu_load_percent")
+    if explicit_percent is not None:
+        return normalize_cpu_load_percent(explicit_percent, unit="percent")
+    return normalize_cpu_load_percent(nested(data, "metrics.cpu_load"))
+
+
 class RouterCard(QGroupBox):
     open_web = Signal(str)
     open_ssh = Signal(str)
+    collect_ssh = Signal(str)
     open_telnet = Signal(str)
     raw_api = Signal(str)
     authenticate = Signal(str)
@@ -64,13 +74,23 @@ class RouterCard(QGroupBox):
         ("Hardware", ("hardware", "identity.hardware"), ""),
         ("Firmware", ("firmware", "identity.firmware", "identity.romversion"), ""),
         ("Temperature", ("metrics.temperature", "metrics.temperature_c"), " °C"),
-        ("CPU Load", ("metrics.cpu_load", "metrics.cpu_load_percent"), " %"),
-        ("CPU Frequency", ("metrics.cpu_frequency", "metrics.cpu_frequency_mhz"), " MHz"),
-        ("RAM", ("metrics.ram_usage", "metrics.ram_usage_percent"), " %"),
-        ("Uptime", ("metrics.uptime", "metrics.uptime_seconds"), " s"),
+        ("CPU Load", ("metrics.cpu_load_percent", "metrics.cpu_load"), " %"),
+        (
+            "CPU Frequency (reported)",
+            ("metrics.cpu_frequency_hz", "metrics.cpu_frequency", "metrics.cpu_frequency_mhz"),
+            "",
+        ),
+        (
+            "RAM",
+            ("metrics.memory_usage_percent", "metrics.ram_usage", "metrics.ram_usage_percent"),
+            " %",
+        ),
+        ("Uptime", ("metrics.uptime_s", "metrics.uptime", "metrics.uptime_seconds"), " s"),
+        ("WAN ↓", ("metrics.wan_rx_bps",), " B/s"),
+        ("WAN ↑", ("metrics.wan_tx_bps",), " B/s"),
         ("Mesh Backhaul", ("metrics.mesh_backhaul",), ""),
         ("RSSI", ("metrics.rssi", "metrics.mesh_rssi"), " dBm"),
-        ("Link Rate", ("metrics.link_rate",), " Mbps"),
+        ("Link Rate", ("metrics.mesh_link_rate", "metrics.link_rate"), " Mbps"),
         ("Ping", ("metrics.ping", "metrics.ping_ms"), " ms"),
         ("Packet Loss", ("metrics.packet_loss", "metrics.packet_loss_percent"), " %"),
         ("Thermal Status", ("thermal.status", "thermal_status"), ""),
@@ -87,20 +107,26 @@ class RouterCard(QGroupBox):
         root = QVBoxLayout(self)
         form = QFormLayout()
         for label, paths, suffix in self._fields:
-            form.addRow(label, QLabel(display(nested(self.data, *paths), suffix)))
+            value = (
+                canonical_cpu_load_percent(self.data)
+                if label == "CPU Load"
+                else nested(self.data, *paths)
+            )
+            form.addRow(label, QLabel(display(value, suffix)))
         root.addLayout(form)
 
         buttons = QHBoxLayout()
         for text, signal in (
             ("OPEN WEB UI", self.open_web),
             ("SSH", self.open_ssh),
+            ("SSH COLLECT", self.collect_ssh),
             ("TELNET", self.open_telnet),
             ("RAW API", self.raw_api),
             ("LOGIN", self.authenticate),
         ):
             button = QPushButton(text)
             button.clicked.connect(lambda _checked=False, s=signal, host=ip: s.emit(host))
-            if text == "SSH":
+            if text in {"SSH", "SSH COLLECT"}:
                 button.setEnabled(self._port_open(22))
             elif text == "TELNET":
                 button.setEnabled(self._port_open(23))

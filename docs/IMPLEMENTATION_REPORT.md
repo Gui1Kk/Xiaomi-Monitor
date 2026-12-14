@@ -93,14 +93,17 @@ credenciais não fazem parte dos collectors padrão.
 ### Métricas externas, térmica e SSH
 
 - ping, perda, jitter aproximado e tempo HTTP são medidos separadamente para
-  roteadores e Internet;
+  cada roteador e para o alvo externo de Internet;
 - o parser suporta saída Windows em português e inglês;
 - a análise térmica exige sinais combinados (temperatura, trip point, carga,
   frequência, cooling state e eventos) para afirmar throttling;
 - temperatura alta isolada nunca vira `THERMAL THROTTLING CONFIRMED`;
-- SSH/Paramiko existe como collector read-only, mas só é habilitado quando a
-  porta estiver realmente disponível e houver credencial válida fornecida pelo
-  usuário;
+- SSH/Paramiko está integrado ao serviço e à UI como collector read-only, mas
+  só é habilitado quando a porta 22 estiver realmente aberta. Antes de pedir a
+  credencial, a UI exibe o fingerprint SHA-256 e exige aprovação explícita; o
+  trust existe apenas na sessão e não grava `known_hosts`;
+- as saídas SSH são normalizadas para carga/frequência de CPU, RAM, uptime,
+  thermal zones, trip points, cooling states, eventos térmicos e storage;
 - comandos e arquivos Linux/OpenWrt ausentes resultam em dados insuficientes.
 
 ### UI e persistência
@@ -108,12 +111,16 @@ credenciais não fazem parte dos collectors padrão.
 A interface PySide6 contém dashboard por roteador, cards de estado, abas de
 histórico, gráficos nos intervalos de 5 min/30 min/1 h/6 h/24 h, diagnóstico,
 alertas, teste térmico A/B passivo, exportação e ações externas condicionadas
-às portas observadas. O loop assíncrono dos collectors fica em thread própria
-para manter o `AsyncClient` no loop correto e o fechamento aguarda os recursos.
+às portas observadas. Há fallback manual restrito a IPv4 privado, refresh Mesh
+forçado e teste explícito da allowlist read-only. O loop assíncrono dos
+collectors fica em thread própria para manter o `AsyncClient` no loop correto;
+futures pendentes são canceladas no fechamento antes de liberar HTTP e SQLite.
 
-O histórico usa SQLite com retenção limitada. JSON, CSV e TXT são exportados
-com sanitização de tokens, cookies e credenciais. Os logs separados de
-aplicação, descoberta, API e térmica passam por filtro de dados sensíveis.
+O histórico usa SQLite com retenção limitada e é reidratado na UI no startup.
+JSON, CSV e TXT combinam contexto de rede, identidade, portas, métricas,
+diagnóstico térmico e histórico, com sanitização de tokens, cookies e
+credenciais. Os logs separados de aplicação, descoberta, API e térmica passam
+por filtro de dados sensíveis.
 
 ## Evidência live registrada
 
@@ -127,9 +134,11 @@ Em 2026-09-18, sem autenticação:
 | BE5000 | RD18, firmware 1.0.87, `192.168.31.238` | Não é gateway; node consistente com a topologia informada, mas não confirmado pela API | HTTP/HTTPS abertos; 22/23 `FILTERED/UNKNOWN` |
 
 Ambos responderam somente à variante LuCI de `init_info`. A coleta externa
-registrou perda de pacotes de 0% no ciclo observado. Temperatura, frequência,
-RAM, armazenamento, thermal zones e cooling devices não foram observados
-porque exigem autenticação/SSH que não estava disponível; o resultado correto é
+registrou perda de pacotes de 0% no ciclo observado. O probe de Internet para
+`1.1.1.1` registrou 32,75 ms de ping, 0% de perda, jitter aproximado de 1 ms e
+HTTP 301 em aproximadamente 79,37 ms. Temperatura, frequência, RAM,
+armazenamento, thermal zones e cooling devices não foram observados porque a
+autenticação não concluiu e SSH não estava disponível; o resultado correto é
 `UNKNOWN / INSUFFICIENT DATA`.
 
 ## Validação automatizada disponível
@@ -137,19 +146,22 @@ porque exigem autenticação/SSH que não estava disponível; o resultado corret
 Rodada final registrada em 2026-09-18, fuso `America/Cuiaba`:
 
 - `cmd /c build.bat`: **exit code 0**;
-- `\.venv312\Scripts\python.exe -m pytest -q`: **18 passed**;
+- `\.venv312\Scripts\python.exe -m pytest -q`: **26 passed**;
 - `\.venv312\Scripts\python.exe -m ruff check .`: **All checks passed**;
 - `\.venv312\Scripts\python.exe -m compileall -q ...`: **pass**;
 - `git diff --check`: **pass**;
 - `\.venv312\Scripts\python.exe -m scripts.live_smoke --output docs\\runtime-smoke.json`:
   **pass**, encontrou os dois roteadores na LAN;
-- smoke GUI do EXE: janela “Xiaomi Mesh Monitor” responsiva por 15 s e
-  encerramento normal: **pass**;
+- smoke GUI do EXE: dois ciclos consecutivos de abrir → aguardar janela
+  responsiva → fechar normalmente; todos os processos encerraram: **pass**;
+- persistência real: `history.db` permaneceu íntegro durante os dois ciclos e
+  continha 58 snapshots dos dois roteadores após a reabertura: **pass**;
 - regressão de autenticação: raiz sem desafio → `/cgi-bin/luci/web` → POST de
   login, sem persistir segredo;
-- testes de SHA-1/SHA-256, fallback único, renovação após 401, timeout/offline,
-  collectors independentes, missing versus zero, parser PT-BR, térmica,
-  SQLite/exportação, cadência e UI smoke;
+- testes de SHA-1/SHA-256, fallback único, renovação single-flight após 401,
+  timeout sem segunda tentativa, collectors independentes e fallbacks de
+  firmware, topologia candidata, missing versus zero, parser PT-BR, SSH,
+  térmica A/B, exportação completa, histórico reidratado e UI smoke;
 - `compileall` e `git diff --check`: executados sem erro reportado;
 - lint do entry point `launcher.py` foi corrigido e a rodada final passou.
 
@@ -166,18 +178,21 @@ do desafio LuCI e passou o smoke/lifecycle. Evidência do artefato:
 | Campo | Valor |
 |---|---|
 | Caminho | `C:\\Users\\guiga\\Documents\\Xiaomi-Monitor\\dist\\XiaomiMeshMonitor.exe` |
-| Tamanho | 70.456.981 bytes |
-| Timestamp do arquivo | 2026-09-18 22:02:43 |
-| SHA-256 | `0551D413A5FF32DD41574F0DBD4779DF6200D2F5999164BA6623BB1157864488` |
+| Tamanho | 70.479.810 bytes |
+| Timestamp do arquivo | 2026-09-18 22:25:17 -04:00 |
+| SHA-256 | `F9203274AD39CBE8ECE389542B93ADF92F5333FE7FF5732BB59E55B9F4D0EF15` |
 | Assinatura Authenticode | não assinada; risco residual explícito |
 
 ## Estado de entrega
 
 Implementação, pesquisa, descoberta live, UI e um executável funcional de
-desenvolvimento/build estão presentes. Antes do gate de entrega ainda devem ser
+desenvolvimento/build estão presentes. Antes do gate integral ainda devem ser
 concluídos:
 
-1. auditoria independente do AntiGravity, com os seis relatórios em
+1. login real bem-sucedido pela UI e coleta autenticada sanitizada;
+2. comprovação explícita da topologia `MAIN/CONTROLLER → MESH NODE` e da
+   telemetria interna disponível no firmware;
+3. auditoria independente do AntiGravity, com os seis relatórios em
    `docs/antigravity/` e veredito explícito.
 
 O repositório foi publicado em `git@github.com:Gui1Kk/Xiaomi-Monitor.git` na
@@ -185,6 +200,9 @@ branch `main`. O histórico remoto inicial, que continha apenas um README, foi
 preservado por merge; o commit de implementação e o merge final foram enviados
 com sucesso. O estado da auditoria AntiGravity continua separado desse push.
 
-Até a autenticação real ser exercitada pela UI, topologia formal e telemetria
-interna permanecem não confirmadas. Essa limitação não invalida a descoberta
-read-only nem os testes simulados, mas impede declarar cobertura live completa.
+Uma tentativa manual de autenticação pós-correção alcançou o fluxo de login,
+mas terminou rejeitada depois do algoritmo detectado e do único fallback
+permitido. Nenhum segredo foi registrado. Portanto, topologia formal e
+telemetria interna permanecem não confirmadas. Essa limitação não invalida a
+descoberta read-only nem os testes automatizados, mas impede declarar cobertura
+live completa ou o gate final como aprovado.

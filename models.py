@@ -41,12 +41,15 @@ class Neighbor:
 class NetworkContext:
     adapter_name: str | None = None
     ipv4: str | None = None
+    local_mac: str | None = None
     prefix_length: int | None = None
     subnet: str | None = None
     gateway: str | None = None
     dns: tuple[str, ...] = ()
     neighbors: tuple[Neighbor, ...] = ()
     routes: tuple[Mapping[str, Any], ...] = ()
+    internet_probe_host: str | None = None
+    internet_metrics: Mapping[str, Any | None] = field(default_factory=dict)
     errors: tuple[str, ...] = ()
 
 

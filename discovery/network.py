@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import platform
 import re
 import socket
@@ -16,6 +17,7 @@ import psutil
 from models import Neighbor, NetworkContext
 
 Runner = Callable[[list[str], float], subprocess.CompletedProcess[str]]
+logger = logging.getLogger("xiaomi_mesh_monitor.discovery")
 
 
 def _run(args: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
@@ -53,8 +55,18 @@ def _active_interface() -> tuple[str | None, str | None, int | None]:
             candidates.append((name, address.address, _prefix_from_netmask(address.netmask)))
     if not candidates:
         return None, _socket_local_ip(), None
-    # Prefer a physical-looking interface, but never infer router role from it.
-    candidates.sort(key=lambda row: ("virtual" in row[0].lower(), "loopback" in row[0].lower()))
+    # The address selected by a UDP routing lookup reflects the active default
+    # route and is more reliable than interface enumeration order when VPN
+    # adapters are also up. This only selects the PC interface; it never infers
+    # any router role.
+    routed_ipv4 = _socket_local_ip()
+    virtual_markers = ("virtual", "vpn", "loopback", "tunnel")
+    candidates.sort(
+        key=lambda row: (
+            bool(routed_ipv4 and row[1] != routed_ipv4),
+            any(marker in row[0].lower() for marker in virtual_markers),
+        )
+    )
     return candidates[0]
 
 
@@ -69,6 +81,18 @@ def _socket_local_ip() -> str | None:
         sock.close()
 
 
+def _interface_mac(adapter_name: str | None) -> str | None:
+    if not adapter_name:
+        return None
+    for address in psutil.net_if_addrs().get(adapter_name, ()):
+        if address.family != psutil.AF_LINK:
+            continue
+        normalized = str(address.address).strip().lower().replace("-", ":")
+        if re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", normalized):
+            return normalized
+    return None
+
+
 def _as_list(value: Any) -> list[Any]:
     if value is None:
         return []
@@ -78,7 +102,7 @@ def _as_list(value: Any) -> list[Any]:
 def _windows_details(runner: Runner, timeout: float) -> dict[str, Any]:
     script = (
         "$cfg=Get-NetIPConfiguration | Where-Object {$_.IPv4Address -and $_.NetAdapter.Status -eq 'Up'};"
-        "$routes=Get-NetRoute -AddressFamily IPv4 | Select-Object DestinationPrefix,NextHop,InterfaceAlias,RouteMetric;"
+        "$routes=Get-NetRoute -AddressFamily IPv4 | Select-Object DestinationPrefix,NextHop,InterfaceAlias,RouteMetric,InterfaceMetric;"
         "$neighbors=Get-NetNeighbor -AddressFamily IPv4 | Where-Object {$_.IPAddress -notlike '224.*'} | "
         "Select-Object IPAddress,LinkLayerAddress,State,InterfaceAlias;"
         "[pscustomobject]@{Config=$cfg | ForEach-Object {[pscustomobject]@{Alias=$_.InterfaceAlias;"
@@ -92,7 +116,20 @@ def _windows_details(runner: Runner, timeout: float) -> dict[str, Any]:
     configs = _as_list(data.get("Config"))
     routes = _as_list(data.get("Routes"))
     neighbors = _as_list(data.get("Neighbors"))
-    chosen = next((c for c in configs if c.get("Gateway")), configs[0] if configs else {})
+    default_routes = [
+        route
+        for route in routes
+        if route.get("DestinationPrefix") == "0.0.0.0/0" and route.get("NextHop")
+    ]
+    default_routes.sort(
+        key=lambda route: int(route.get("RouteMetric") or 0)
+        + int(route.get("InterfaceMetric") or 0)
+    )
+    preferred_alias = default_routes[0].get("InterfaceAlias") if default_routes else None
+    chosen = next(
+        (config for config in configs if config.get("Alias") == preferred_alias),
+        next((config for config in configs if config.get("Gateway")), configs[0] if configs else {}),
+    )
     return {"config": chosen, "routes": routes, "neighbors": neighbors}
 
 
@@ -180,9 +217,11 @@ def discover_network(*, runner: Runner = _run, timeout: float = 4.0) -> NetworkC
             subnet = str(ipaddress.ip_network(f"{ipv4}/{prefix}", strict=False))
         except ValueError as exc:
             errors.append(f"subnet: {exc}")
-    return NetworkContext(
+    local_mac = _interface_mac(adapter)
+    context = NetworkContext(
         adapter_name=adapter,
         ipv4=ipv4,
+        local_mac=local_mac,
         prefix_length=prefix,
         subnet=subnet,
         gateway=gateway,
@@ -191,3 +230,13 @@ def discover_network(*, runner: Runner = _run, timeout: float = 4.0) -> NetworkC
         routes=routes,
         errors=tuple(errors),
     )
+    logger.info(
+        "network adapter=%s ipv4=%s subnet=%s gateway=%s neighbors=%d errors=%d",
+        adapter,
+        ipv4,
+        subnet,
+        gateway,
+        len(neighbors),
+        len(errors),
+    )
+    return context

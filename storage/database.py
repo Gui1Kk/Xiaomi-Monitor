@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import re
 import sqlite3
 import threading
@@ -18,6 +19,68 @@ _SENSITIVE_KEY = re.compile(
     re.IGNORECASE,
 )
 _STOK_IN_TEXT = re.compile(r"(?i)([;/]stok=)[^/;?\s]+")
+
+# History feeds time-series charts and exports. Raw endpoint responses (topology,
+# clients, SSH logs, and similar structures) belong only in the current in-memory
+# state; repeating them in every sample makes the short history grow without bound.
+_HISTORY_METRIC_NAMES = (
+    "uptime_s",
+    "cpu_load",
+    "cpu_load_percent",
+    "cpu_frequency_hz",
+    "cpu_frequency",
+    "cpu_frequency_mhz",
+    "cpu_max_frequency_hz",
+    "memory_total_bytes",
+    "memory_used_bytes",
+    "memory_usage_percent",
+    "ram_usage_percent",
+    "temperature",
+    "temperature_c",
+    "wan_rx_bps",
+    "wan_tx_bps",
+    "wan_rx_bytes",
+    "wan_tx_bytes",
+    "mesh_link_rate",
+    "link_rate",
+    "rssi",
+    "mesh_rssi",
+    "ping",
+    "ping_ms",
+    "packet_loss",
+    "packet_loss_percent",
+    "jitter_ms",
+    "http_response_ms",
+    "http_status",
+    "ssh_available",
+)
+_MAX_HISTORY_METRICS_BYTES = 4_096
+_MAX_SCALAR_JSON_BYTES = 64
+_MISSING = object()
+
+
+def _bounded_time_series_metrics(metrics: Mapping[str, Any]) -> dict[str, Any]:
+    """Project arbitrary collector output into a small scalar-only history row."""
+    result: dict[str, Any] = {}
+    for name in _HISTORY_METRIC_NAMES:
+        value = metrics.get(name, _MISSING)
+        if value is _MISSING:
+            continue
+        if value is not None and not isinstance(value, (bool, int, float)):
+            continue
+        if isinstance(value, float) and not math.isfinite(value):
+            continue
+        try:
+            encoded_value = json.dumps(value, allow_nan=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            continue
+        if len(encoded_value.encode("utf-8")) > _MAX_SCALAR_JSON_BYTES:
+            continue
+        candidate = {**result, name: value}
+        encoded_candidate = json.dumps(candidate, allow_nan=False, separators=(",", ":"))
+        if len(encoded_candidate.encode("utf-8")) <= _MAX_HISTORY_METRICS_BYTES:
+            result = candidate
+    return result
 
 
 def sanitize(value: Any) -> Any:
@@ -72,7 +135,7 @@ class HistoryStore:
 
     def record_snapshot(self, snapshot: Any, *, observed_at: datetime | None = None) -> None:
         observed = (observed_at or datetime.now(UTC)).astimezone(UTC).isoformat()
-        safe_metrics = sanitize(dict(snapshot.metrics))
+        safe_metrics = _bounded_time_series_metrics(snapshot.metrics)
         safe_errors = sanitize(list(snapshot.errors))
         with self._lock:
             self._connection.execute(

@@ -20,14 +20,20 @@ Nos dois aparelhos, `/cgi-bin/luci/api/xqsystem/init_info` respondeu; `/api/xqsy
 - testa HTTP/HTTPS e as duas variantes conhecidas de `init_info`;
 - identifica modelo, revisão e firmware a partir da resposta real;
 - mantém papéis Mesh como `UNKNOWN` quando não há evidência suficiente;
-- mede disponibilidade, ping, perda, jitter e tempo HTTP sem transformar ausência em zero;
+- mede disponibilidade, ping, perda, jitter e tempo HTTP separadamente para
+  roteadores e Internet, sem transformar ausência em zero;
 - testa passivamente 22/23/80/443;
 - suporta login MiWiFi SHA1/SHA256 com seleção por `newEncryptMode` e um único fallback;
 - mantém senha e `stok` somente em memória e renova sessão uma vez quando necessário;
 - coleta endpoints independentes: falha em uma API não encerra os demais coletores;
-- armazena histórico limitado em SQLite e exporta JSON, CSV ou TXT sanitizados;
+- reidrata histórico limitado do SQLite no startup e exporta JSON, CSV ou TXT
+  sanitizados com contexto de rede, identidade, portas, métricas e histórico;
 - mostra dashboard, diagnóstico, gráficos de 5 min a 24 h e teste térmico A/B passivo;
-- abre o painel correto no navegador e habilita SSH/Telnet somente quando a porta foi observada aberta.
+- oferece fallback manual restrito a IPv4 privado e teste explícito da allowlist
+  read-only;
+- abre o painel correto no navegador e habilita SSH/Telnet somente quando a
+  porta foi observada aberta; o collector SSH exige aprovação do fingerprint
+  SHA-256 e mantém credenciais apenas em memória.
 
 ## Segurança
 

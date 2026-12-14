@@ -28,6 +28,8 @@ async def run(output: Path | None = None) -> dict[str, object]:
                     "subnet": state.network.subnet,
                     "gateway": state.network.gateway,
                     "dns": state.network.dns,
+                    "internet_probe_host": state.network.internet_probe_host,
+                    "internet_metrics": state.network.internet_metrics,
                 },
                 "routers": [
                     {

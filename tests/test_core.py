@@ -2,18 +2,26 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from pathlib import Path
 from urllib.parse import parse_qs
 
 import httpx
+import pytest
 
 from collectors.api import DEFAULT_COLLECTORS, ApiCollector, collect_all, extract_metric
 from collectors.external import parse_ping_output
 from diagnostics.service import extract_identity
 from discovery.routers import INIT_INFO_PATHS, classify_router, probe_init_info
-from miwifi.auth import AuthAlgorithm, MiWifiAuthenticator, compute_password_hash
-from miwifi.client import MiWifiClient
+from miwifi.auth import (
+    AuthAlgorithm,
+    AuthenticationError,
+    MiWifiAuthenticator,
+    compute_password_hash,
+)
+from miwifi.client import MiWifiClient, MiWifiError
 from models import RouterRole, RouterSnapshot, ThermalAssessment
+from ssh import normalize_ssh_metrics
 from storage import HistoryStore, sanitize
 from thermal import analyze_thermal
 
@@ -37,6 +45,21 @@ def test_failed_collector_is_isolated_and_returns_unavailable() -> None:
     metrics, error = run(collector.collect(OfflineClient()))
     assert metrics == {"cpu_load": None}
     assert error and "TimeoutError" in error
+
+
+def test_collector_uses_safe_firmware_path_fallback() -> None:
+    class VariantClient:
+        async def get_json(self, path: str):
+            if path == "/legacy":
+                raise MiWifiError("unsupported")
+            return {"cpu": {"load": 0}}
+
+    collector = ApiCollector(
+        "system", ("/legacy", "/current"), {"cpu_load": ("cpu.load",)}
+    )
+    metrics, error = run(collector.collect(VariantClient()))
+    assert metrics == {"cpu_load": 0}
+    assert error is None
 
 
 def test_ping_loss_parser_supports_pt_br_and_english_and_preserves_zero() -> None:
@@ -117,6 +140,26 @@ def test_auth_reads_challenge_from_fixed_luci_page_after_root_redirector() -> No
     ]
 
 
+def test_auth_transport_timeout_does_not_trigger_alternate_login_attempt() -> None:
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        raise httpx.ReadTimeout("router timed out", request=request)
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            auth = MiWifiAuthenticator("http://router", client=http)
+            await auth.authenticate(
+                "password", {"newEncryptMode": 1, "key": "key", "deviceId": "device"}
+            )
+
+    with pytest.raises(AuthenticationError, match="transport"):
+        run(scenario())
+    assert attempts == 1
+
+
 def test_client_renews_stok_once_after_401() -> None:
     logins = 0
     data_calls = 0
@@ -150,6 +193,61 @@ def test_client_renews_stok_once_after_401() -> None:
     assert data_calls == 2
 
 
+def test_concurrent_401_responses_share_one_reauthentication() -> None:
+    logins = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal logins
+        if request.url.path.endswith("/login"):
+            logins += 1
+            return httpx.Response(200, json={"token": f"token-{logins}"})
+        if ";stok=token-1" in request.url.path:
+            await asyncio.sleep(0.01)
+            return httpx.Response(401, json={"code": 401})
+        return httpx.Response(200, json={"code": 0, "cpu": {"load": 0}})
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = MiWifiClient(
+                "http://router",
+                {"newEncryptMode": 1, "key": "key", "deviceId": "device"},
+                client=http,
+                password_provider=lambda: "password",
+            )
+            await client.authenticate("password")
+            first, second = await asyncio.gather(
+                client.get_json("/api/misystem/status"),
+                client.get_json("/api/misystem/status"),
+            )
+            assert first["cpu"]["load"] == 0
+            assert second["cpu"]["load"] == 0
+            await client.close()
+
+    run(scenario())
+    assert logins == 2
+
+
+def test_nonzero_api_code_is_an_endpoint_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/login"):
+            return httpx.Response(200, json={"code": 0, "token": "token"})
+        return httpx.Response(200, json={"code": 500, "msg": "unsupported"})
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = MiWifiClient(
+                "http://router",
+                {"newEncryptMode": 1, "key": "key", "deviceId": "device"},
+                client=http,
+                password_provider=lambda: "password",
+            )
+            await client.authenticate("password")
+            await client.get_json("/api/unsupported")
+
+    with pytest.raises(MiWifiError, match="code 500"):
+        run(scenario())
+
+
 def test_probe_tests_both_init_info_paths_and_handles_404() -> None:
     called: list[str] = []
 
@@ -172,7 +270,7 @@ def test_probe_tests_both_init_info_paths_and_handles_404() -> None:
 
     found = run(scenario())
     assert found is not None
-    assert called == list(INIT_INFO_PATHS)
+    assert called == [*INIT_INFO_PATHS, *INIT_INFO_PATHS]
     assert found.working_paths == (INIT_INFO_PATHS[1],)
 
 
@@ -262,6 +360,35 @@ def test_thermal_confirmation_requires_multiple_signals() -> None:
     assert confirmed.status.value == "THERMAL THROTTLING CONFIRMED"
 
 
+def test_ssh_output_is_normalized_into_thermal_and_system_metrics() -> None:
+    metrics = normalize_ssh_metrics(
+        {
+            "cpuinfo": "processor : 0\nprocessor : 1\n",
+            "loadavg": "1.00 0.80 0.60 1/100 42",
+            "meminfo": "MemTotal: 1000 kB\nMemAvailable: 250 kB\n",
+            "uptime": "123.5 10.0",
+            "thermal": (
+                "ZONE:/sys/class/thermal/thermal_zone0\n"
+                "temp=72000\ntrip_point_0_temp=85000\n"
+            ),
+            "cooling": "DEVICE:/sys/class/thermal/cooling_device0\ncur_state=1\n",
+            "cpufreq": (
+                "FILE:/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq\n800000\n"
+                "FILE:/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq\n1600000\n"
+            ),
+            "kernel_thermal": "thermal throttling event",
+            "disk": "/dev/root 10M 5M 5M 50% /",
+        }
+    )
+    assert metrics["cpu_load"] == 0.5
+    assert metrics["memory_usage_percent"] == 75.0
+    assert metrics["temperature_c"] == 72.0
+    assert metrics["thermal_trip_points_c"] == [85.0]
+    assert metrics["cooling_states"] == [1]
+    assert metrics["cpu_frequency_hz"] == 800_000_000
+    assert metrics["cpu_max_frequency_hz"] == 1_600_000_000
+
+
 def test_sqlite_retention_export_and_sanitization(tmp_path: Path) -> None:
     store = HistoryStore(tmp_path / "history.db")
     snapshot = RouterSnapshot(
@@ -279,3 +406,30 @@ def test_sqlite_retention_export_and_sanitization(tmp_path: Path) -> None:
     assert "stok=abc" not in text
     assert "cpu_load" in text
     assert sanitize({"password": "x"}) == {"password": "[REDACTED]"}
+
+
+def test_service_export_combines_identity_network_and_history(tmp_path: Path) -> None:
+    from diagnostics.service import MonitorService
+
+    service = MonitorService(tmp_path / "history.db")
+    snapshot = RouterSnapshot(
+        ip="192.168.31.1",
+        model="BE3600",
+        hardware="RD15",
+        firmware="1.0.87",
+        role=RouterRole.MAIN,
+        metrics={"cpu_load": 0, "temperature_c": None},
+    )
+    service.state = type(service.state)(
+        network=service.state.network,
+        routers=(snapshot,),
+        diagnostics=("sanitized diagnostic",),
+    )
+    service.store.record_snapshot(snapshot)
+    destination = service.export(tmp_path / "full-report.json", format="json")
+    payload = json.loads(destination.read_text(encoding="utf-8"))
+    assert payload["routers"][0]["model"] == "BE3600"
+    assert payload["routers"][0]["hardware"] == "RD15"
+    assert payload["history"][0]["metrics"]["cpu_load"] == 0
+    assert payload["network"]["internet_metrics"] == {}
+    run(service.close())

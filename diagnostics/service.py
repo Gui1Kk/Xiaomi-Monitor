@@ -3,23 +3,34 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import json
+import time
 from collections.abc import Mapping
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from collectors import ExternalMetricsCollector, collect_all
+from collectors.api import DEFAULT_COLLECTORS, extract_metric
 from discovery import (
     RouterDiscovery,
     classify_router,
     discover_network,
     discover_routers,
     probe_ports,
+    topology_candidate_hosts,
 )
 from miwifi import MiWifiClient
-from models import MonitorState, NetworkContext, RouterSnapshot
-from storage import HistoryStore
+from models import MonitorState, NetworkContext, PortStatus, RouterSnapshot
+from ssh import (
+    SshCollector,
+    SshCredentials,
+    fetch_host_fingerprint,
+    normalize_ssh_metrics,
+)
+from storage import HistoryStore, sanitize
 from thermal import analyze_thermal
 
 
@@ -78,6 +89,8 @@ class MonitorService:
     :meth:`close`; neither is passed to SQLite or exports.
     """
 
+    SSH_METRIC_TTL_SECONDS = 30.0
+
     def __init__(
         self,
         db_path: str | Path = Path("data") / "history.sqlite3",
@@ -85,22 +98,37 @@ class MonitorService:
         discovery_timeout: float = 1.2,
         request_timeout: float = 3.0,
         retention_hours: int = 24 * 7,
+        internet_probe_host: str = "1.1.1.1",
     ) -> None:
         self.discovery_timeout = discovery_timeout
         self.request_timeout = request_timeout
+        self.internet_probe_host = internet_probe_host
         self.store = HistoryStore(db_path, retention_hours=retention_hours)
         self.state = MonitorState(network=NetworkContext())
         self._discoveries: dict[str, RouterDiscovery] = {}
         self._clients: dict[str, MiWifiClient] = {}
         self._passwords: dict[str, str] = {}
+        self._reauthentication_locks: dict[str, asyncio.Lock] = {}
         self._collector_last_run: dict[str, dict[str, float]] = {}
+        self._collector_errors: dict[str, dict[str, str]] = {}
+        self._active_ssh: set[SshCollector] = set()
+        self._ssh_observations: dict[str, tuple[float, dict[str, Any | None]]] = {}
+        self._ssh_errors: dict[str, tuple[str, ...]] = {}
+        self._closing = False
         self._external = ExternalMetricsCollector(timeout=request_timeout)
 
     async def startup(self, manual_hosts: tuple[str, ...] = ()) -> MonitorState:
         network = await asyncio.to_thread(discover_network)
-        discoveries = await discover_routers(
-            network, timeout=self.discovery_timeout, manual_hosts=manual_hosts
+        discoveries, internet = await asyncio.gather(
+            discover_routers(network, timeout=self.discovery_timeout, manual_hosts=manual_hosts),
+            self._external.collect(self.internet_probe_host),
         )
+        network = replace(
+            network,
+            internet_probe_host=self.internet_probe_host,
+            internet_metrics=internet,
+        )
+        await self._reconcile_router_sessions(discoveries)
         self._discoveries = {item.ip: item for item in discoveries}
         snapshots = await asyncio.gather(*(self._initial_snapshot(item, network) for item in discoveries))
         diagnostics = list(network.errors)
@@ -110,6 +138,43 @@ class MonitorService:
         for snapshot in snapshots:
             self.store.record_snapshot(snapshot, observed_at=self.state.updated_at)
         return self.state
+
+    async def _reconcile_router_sessions(
+        self, discoveries: tuple[RouterDiscovery, ...]
+    ) -> None:
+        current = {item.ip: item for item in discoveries}
+        session_ips = set(self._clients) | set(self._passwords) | set(self._collector_last_run)
+        stale_ips: set[str] = set()
+        for ip in session_ips:
+            previous = self._discoveries.get(ip)
+            discovered = current.get(ip)
+            if discovered is None or previous is None:
+                stale_ips.add(ip)
+                continue
+            expected_base_url = f"{discovered.scheme}://{ip}".rstrip("/")
+            client = self._clients.get(ip)
+            client_base_url = getattr(client, "base_url", expected_base_url)
+            client_init_info = getattr(client, "init_info", discovered.info)
+            if (
+                previous.scheme != discovered.scheme
+                or previous.info != discovered.info
+                or client_base_url != expected_base_url
+                or client_init_info != discovered.info
+            ):
+                stale_ips.add(ip)
+
+        await asyncio.gather(
+            *(self._clients[ip].close() for ip in stale_ips if ip in self._clients),
+            return_exceptions=True,
+        )
+        for ip in stale_ips:
+            self._clients.pop(ip, None)
+            self._passwords.pop(ip, None)
+            self._collector_last_run.pop(ip, None)
+            self._collector_errors.pop(ip, None)
+            self._reauthentication_locks.pop(ip, None)
+            self._ssh_observations.pop(ip, None)
+            self._ssh_errors.pop(ip, None)
 
     async def _initial_snapshot(
         self, discovery: RouterDiscovery, network: NetworkContext
@@ -151,47 +216,113 @@ class MonitorService:
         return provide
 
     async def reauthenticate(self, ip: str, password: str) -> None:
-        discovery = self._discoveries.get(ip)
-        if discovery is None:
-            raise KeyError(f"unknown router: {ip}")
-        self._passwords[ip] = password
-        client = self._clients.get(ip)
-        if client is None:
-            client = MiWifiClient(
-                f"{discovery.scheme}://{ip}",
-                discovery.info,
-                password_provider=self._password_provider(ip),
-                timeout=self.request_timeout,
-            )
-            self._clients[ip] = client
-        await client.authenticate(password)
+        if self._closing:
+            raise RuntimeError("service is closing")
+        lock = self._reauthentication_locks.setdefault(ip, asyncio.Lock())
+        async with lock:
+            if self._closing:
+                raise RuntimeError("service is closing")
+            discovery = self._discoveries.get(ip)
+            if discovery is None:
+                raise KeyError(f"unknown router: {ip}")
+            client = self._clients.get(ip)
+            created_client = client is None
+            if client is None:
+                client = MiWifiClient(
+                    f"{discovery.scheme}://{ip}",
+                    discovery.info,
+                    password_provider=self._password_provider(ip),
+                    client_mac=self.state.network.local_mac,
+                    timeout=self.request_timeout,
+                )
+            try:
+                await client.authenticate(password)
+            except BaseException:
+                if created_client:
+                    await asyncio.gather(client.close(), return_exceptions=True)
+                raise
+            self._passwords[ip] = password
+            if created_client:
+                self._clients[ip] = client
 
     async def refresh(self, passwords: Mapping[str, str] | None = None) -> MonitorState:
         for ip, password in (passwords or {}).items():
             if ip in self._discoveries:
                 await self.reauthenticate(ip, password)
-        refreshed = await asyncio.gather(*(self._refresh_one(item) for item in self.state.routers))
+        refreshed_result = await asyncio.gather(
+            *(self._refresh_one(item) for item in self.state.routers),
+            self._external.collect(self.internet_probe_host),
+        )
+        refreshed = refreshed_result[:-1]
+        internet = refreshed_result[-1]
+        network = replace(
+            self.state.network,
+            internet_probe_host=self.internet_probe_host,
+            internet_metrics=internet,
+        )
+        snapshots = list(refreshed)
+        topology_candidates: set[str] = set()
+        for snapshot in snapshots:
+            for key in ("mesh_topology", "mesh_nodes", "devices"):
+                topology_candidates.update(
+                    topology_candidate_hosts(snapshot.metrics.get(key), network)
+                )
+        new_candidates = tuple(
+            sorted(topology_candidates.difference(self._discoveries))
+        )
+        if new_candidates:
+            expanded = await discover_routers(
+                network,
+                timeout=self.discovery_timeout,
+                manual_hosts=new_candidates,
+            )
+            new_discoveries = [
+                item for item in expanded if item.ip not in self._discoveries
+            ]
+            self._discoveries.update({item.ip: item for item in new_discoveries})
+            if new_discoveries:
+                snapshots.extend(
+                    await asyncio.gather(
+                        *(self._initial_snapshot(item, network) for item in new_discoveries)
+                    )
+                )
         self.state = MonitorState(
-            network=self.state.network,
-            routers=tuple(refreshed),
+            network=network,
+            routers=tuple(snapshots),
             diagnostics=self.state.diagnostics,
         )
-        for snapshot in refreshed:
+        for snapshot in snapshots:
             self.store.record_snapshot(snapshot, observed_at=self.state.updated_at)
         return self.state
+
+    async def refresh_mesh(self) -> MonitorState:
+        for schedule in self._collector_last_run.values():
+            schedule.pop("mesh", None)
+        return await self.refresh()
 
     async def _refresh_one(self, previous: RouterSnapshot) -> RouterSnapshot:
         external = await self._external.collect(previous.ip)
         metrics: dict[str, Any | None] = dict(previous.metrics)
+        ssh_observation = self._ssh_observations.get(previous.ip)
+        if (
+            ssh_observation is not None
+            and time.monotonic() - ssh_observation[0] > self.SSH_METRIC_TTL_SECONDS
+        ):
+            for name, observed_value in ssh_observation[1].items():
+                if metrics.get(name) == observed_value:
+                    metrics[name] = None
+            self._ssh_observations.pop(previous.ip, None)
+            self._ssh_errors.pop(previous.ip, None)
         metrics.update(external)
-        errors: list[str] = []
         client = self._clients.get(previous.ip)
         if client and client.authenticated:
             api_metrics, api_errors = await collect_all(
                 client, last_run=self._collector_last_run.setdefault(previous.ip, {})
             )
+            # Presence is authoritative. Failed due collectors return their
+            # fields as None; collectors that are not due omit their fields.
             metrics.update(api_metrics)
-            errors.extend(api_errors)
+            self._update_collector_errors(previous.ip, api_metrics, api_errors)
         topology = metrics.get("mesh_topology")
         discovery = self._discoveries[previous.ip]
         role, evidence = classify_router(
@@ -206,18 +337,311 @@ class MonitorService:
             thermal=analyze_thermal(metrics),
             online=online,
             last_seen=datetime.now(UTC) if online else previous.last_seen,
-            errors=tuple(errors),
+            errors=self._current_errors(previous, discovery),
         )
 
+    def _update_collector_errors(
+        self,
+        ip: str,
+        metrics: Mapping[str, Any | None],
+        errors: tuple[str, ...],
+    ) -> None:
+        active = self._collector_errors.setdefault(ip, {})
+        reported = {error.partition(":")[0]: error for error in errors}
+        touched = {
+            collector.name
+            for collector in DEFAULT_COLLECTORS
+            if any(name in metrics for name in collector.fields)
+        }
+        for name in touched:
+            if name in reported:
+                active[name] = reported[name]
+            else:
+                active.pop(name, None)
+        active.update(reported)
+
+    def _current_errors(
+        self, previous: RouterSnapshot, discovery: RouterDiscovery
+    ) -> tuple[str, ...]:
+        collector_names = {collector.name for collector in DEFAULT_COLLECTORS}
+        retained = [
+            error
+            for error in previous.errors
+            if error.partition(":")[0] not in collector_names
+            and not error.startswith("ssh:")
+        ]
+        errors = [*discovery.errors, *retained]
+        errors.extend(self._collector_errors.get(previous.ip, {}).values())
+        errors.extend(f"ssh: {item}" for item in self._ssh_errors.get(previous.ip, ()))
+        return tuple(dict.fromkeys(errors))
+
+    def history_rows(self, *, hours: int = 24) -> list[dict[str, Any]]:
+        since = datetime.now(UTC) - timedelta(hours=max(1, hours))
+        return self.store.rows(since=since)
+
+    def diagnostic_details(self) -> dict[str, Any]:
+        routers: dict[str, Any] = {}
+        for snapshot in self.state.routers:
+            client = self._clients.get(snapshot.ip)
+            available = sorted(
+                key for key, value in snapshot.metrics.items() if value is not None
+            )
+            unavailable = sorted(
+                key for key, value in snapshot.metrics.items() if value is None
+            )
+            routers[snapshot.ip] = {
+                "discovery_sources": snapshot.discovery_sources,
+                "api_paths": snapshot.api_paths,
+                "authenticated": bool(client and client.authenticated),
+                "authentication_algorithm": client.auth_algorithm if client else None,
+                "available_metrics": available,
+                "unavailable_metrics": unavailable,
+                "errors": snapshot.errors,
+            }
+        return sanitize(
+            {
+                "internet_probe_host": self.internet_probe_host,
+                "routers": routers,
+            }
+        )
+
+    async def test_read_only_endpoints(self) -> dict[str, Any]:
+        """Probe only the fixed, audited collector allowlist once per authenticated router."""
+        report: dict[str, Any] = {}
+        for snapshot in self.state.routers:
+            client = self._clients.get(snapshot.ip)
+            if client is None or not client.authenticated:
+                report[snapshot.ip] = {
+                    "status": "AUTHENTICATION REQUIRED",
+                    "endpoints": {},
+                }
+                continue
+            async def probe(
+                collector: Any,
+                target_client: MiWifiClient = client,
+            ) -> tuple[dict[str, Any] | None, str | None]:
+                failures: list[str] = []
+                for endpoint in collector.endpoints:
+                    path = endpoint.path
+                    try:
+                        payload = await target_client.get_json(
+                            path,
+                            authenticated=endpoint.authenticated,
+                        )
+                        return dict(payload), None
+                    except Exception as exc:  # noqa: BLE001 - per-endpoint diagnostic boundary
+                        failures.append(f"{path}: {type(exc).__name__}: {exc}")
+                return None, " | ".join(failures)
+
+            results = await asyncio.gather(*(probe(collector) for collector in DEFAULT_COLLECTORS))
+            endpoints: dict[str, Any] = {}
+            for collector, (payload, error) in zip(DEFAULT_COLLECTORS, results, strict=True):
+                values = (
+                    {
+                        name: extract_metric(payload, aliases)
+                        for name, aliases in collector.fields.items()
+                    }
+                    if payload is not None
+                    else {name: None for name in collector.fields}
+                )
+                endpoints[collector.name] = {
+                    "paths": collector.paths,
+                    "status": "ERROR" if error else "OK",
+                    "available_fields": sorted(key for key, value in values.items() if value is not None),
+                    "unavailable_fields": sorted(key for key, value in values.items() if value is None),
+                    "error": error,
+                    "response": sanitize(payload) if payload is not None else None,
+                }
+            report[snapshot.ip] = {"status": "COMPLETE", "endpoints": endpoints}
+        return sanitize(report)
+
+    def _router_snapshot(self, ip: str) -> RouterSnapshot:
+        snapshot = next((item for item in self.state.routers if item.ip == ip), None)
+        if snapshot is None:
+            raise KeyError(f"unknown router: {ip}")
+        return snapshot
+
+    async def ssh_fingerprint(self, ip: str) -> str:
+        snapshot = self._router_snapshot(ip)
+        if snapshot.ports.get(22) is not PortStatus.OPEN:
+            raise RuntimeError("SSH collection is disabled because TCP 22 is not OPEN")
+        return await fetch_host_fingerprint(ip, timeout=self.request_timeout)
+
+    async def collect_ssh(
+        self,
+        ip: str,
+        username: str,
+        password: str,
+        expected_fingerprint: str,
+    ) -> MonitorState:
+        if self._closing:
+            raise RuntimeError("service is closing")
+        snapshot = self._router_snapshot(ip)
+        if snapshot.ports.get(22) is not PortStatus.OPEN:
+            raise RuntimeError("SSH collection is disabled because TCP 22 is not OPEN")
+        collector = SshCollector(
+            ip,
+            SshCredentials(username=username, password=password),
+            expected_fingerprint=expected_fingerprint,
+            timeout=self.request_timeout,
+        )
+        self._active_ssh.add(collector)
+        try:
+            raw, ssh_errors = await collector.collect()
+            if self._closing:
+                raise asyncio.CancelledError
+        finally:
+            if collector.is_closed:
+                self._active_ssh.discard(collector)
+        metrics = dict(snapshot.metrics)
+        ssh_metrics = normalize_ssh_metrics(raw)
+        metrics.update(ssh_metrics)
+        self._ssh_observations[ip] = (time.monotonic(), dict(ssh_metrics))
+        self._ssh_errors[ip] = ssh_errors
+        updated = replace(
+            snapshot,
+            metrics=metrics,
+            thermal=analyze_thermal(metrics),
+            errors=(*snapshot.errors, *(f"ssh: {item}" for item in ssh_errors)),
+        )
+        routers = tuple(updated if item.ip == ip else item for item in self.state.routers)
+        self.state = MonitorState(
+            network=self.state.network,
+            routers=routers,
+            diagnostics=self.state.diagnostics,
+        )
+        self.store.record_snapshot(updated, observed_at=self.state.updated_at)
+        return self.state
+
     def export(self, path: str | Path, *, format: str = "json") -> Path:
-        return self.store.export(path, format=format)
+        destination = Path(path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        routers = [
+            {
+                "ip": item.ip,
+                "mac": item.mac,
+                "model": item.model,
+                "hardware": item.hardware,
+                "firmware": item.firmware,
+                "display_name": item.display_name,
+                "role": item.role.value,
+                "role_evidence": item.role_evidence,
+                "discovery_sources": item.discovery_sources,
+                "api_paths": item.api_paths,
+                "ports": {str(port): status.value for port, status in item.ports.items()},
+                "metrics": item.metrics,
+                "thermal": item.thermal,
+                "online": item.online,
+                "last_seen": item.last_seen,
+                "errors": item.errors,
+            }
+            for item in self.state.routers
+        ]
+        report = sanitize(
+            {
+                "generated_at": datetime.now(UTC),
+                "network": self.state.network,
+                "routers": routers,
+                "diagnostics": self.state.diagnostics,
+                "history": self.store.rows(),
+            }
+        )
+        normalized = format.lower()
+        if normalized == "json":
+            destination.write_text(
+                json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        elif normalized == "txt":
+            destination.write_text(
+                json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True),
+                encoding="utf-8",
+            )
+        elif normalized == "csv":
+            history = list(report["history"])
+            identities = {str(item["ip"]): item for item in report["routers"]}
+            metric_names = sorted(
+                {str(name) for row in history for name in (row.get("metrics") or {})}
+            )
+            columns = [
+                "observed_at",
+                "router_ip",
+                "model",
+                "hardware",
+                "firmware",
+                "role",
+                "online",
+                "thermal_status",
+                *metric_names,
+            ]
+            with destination.open("w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
+                writer.writeheader()
+                for row in history:
+                    identity = identities.get(str(row.get("router_ip")), {})
+                    flat = {
+                        "observed_at": row.get("observed_at"),
+                        "router_ip": row.get("router_ip"),
+                        "model": identity.get("model"),
+                        "hardware": identity.get("hardware"),
+                        "firmware": identity.get("firmware"),
+                        "role": row.get("role"),
+                        "online": row.get("online"),
+                        "thermal_status": row.get("thermal_status"),
+                    }
+                    for name in metric_names:
+                        value = (row.get("metrics") or {}).get(name)
+                        flat[name] = (
+                            json.dumps(value, ensure_ascii=False)
+                            if isinstance(value, (dict, list))
+                            else value
+                        )
+                    writer.writerow(flat)
+        else:
+            raise ValueError("format must be one of: json, csv, txt")
+        return destination
 
     async def close(self) -> None:
-        await asyncio.gather(*(client.close() for client in self._clients.values()))
+        self._closing = True
+        failures: list[BaseException] = []
+        active_ssh = tuple(self._active_ssh)
+        for collector in active_ssh:
+            collector.cancel()
+        if active_ssh:
+            wait_results = await asyncio.gather(
+                *(collector.wait_closed(timeout=self.request_timeout + 1.0) for collector in active_ssh),
+                return_exceptions=True,
+            )
+            for collector, result in zip(active_ssh, wait_results, strict=True):
+                if isinstance(result, BaseException):
+                    failures.append(result)
+                elif not result:
+                    failures.append(
+                        TimeoutError(
+                            f"SSH collector for {getattr(collector, 'host', 'unknown host')} "
+                            "did not stop in time"
+                        )
+                    )
+        client_results = await asyncio.gather(
+            *(client.close() for client in tuple(self._clients.values())),
+            return_exceptions=True,
+        )
+        failures.extend(
+            result for result in client_results if isinstance(result, BaseException)
+        )
+        self._active_ssh.clear()
         self._clients.clear()
         self._passwords.clear()
+        self._reauthentication_locks.clear()
         self._collector_last_run.clear()
-        self.store.close()
+        self._collector_errors.clear()
+        self._ssh_observations.clear()
+        self._ssh_errors.clear()
+        try:
+            self.store.close()
+        except BaseException as exc:  # noqa: BLE001 - re-raised below in the BaseExceptionGroup
+            failures.append(exc)
+        if failures:
+            raise BaseExceptionGroup("service shutdown encountered failures", failures)
 
 
 def _string(value: Any | None) -> str | None:

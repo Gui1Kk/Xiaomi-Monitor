@@ -2,33 +2,83 @@
 
 from __future__ import annotations
 
+import logging
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from models import ThermalAssessment, ThermalStatus
 
+logger = logging.getLogger("xiaomi_mesh_monitor.thermal")
+
 
 def _number(value: Any) -> float | None:
-    try:
-        return float(value) if value is not None else None
-    except (TypeError, ValueError):
+    if isinstance(value, bool):
         return None
+    try:
+        number = float(value) if value is not None else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if number is not None and math.isfinite(number) else None
+
+
+def _cpu_load_percent(metrics: Mapping[str, Any]) -> float | None:
+    canonical = _number(metrics.get("cpu_load_percent"))
+    if canonical is not None:
+        return canonical if 0 <= canonical <= 100 else None
+    legacy = _number(metrics.get("cpu_load"))
+    if legacy is None or legacy < 0:
+        return None
+    percent = legacy * 100 if legacy <= 1 else legacy
+    return percent if percent <= 100 else None
+
+
+def _thermal_context(metrics: Mapping[str, Any]) -> tuple[float | None, float | None]:
+    """Return a temperature/trip pair only when their relationship is known.
+
+    SSH can report several thermal zones.  A highest temperature and a lowest
+    trip point from separate zones are not evidence of thermal pressure, so a
+    supplied ``thermal_zones`` structure takes precedence over legacy flat
+    fields.  Flat fields remain usable only with one reported trip point.
+    """
+    zones = metrics.get("thermal_zones")
+    if zones is not None:
+        zone_values = zones.values() if isinstance(zones, Mapping) else zones
+        if not isinstance(zone_values, Sequence) or isinstance(zone_values, (str, bytes)):
+            return None, None
+        pairs: list[tuple[float, float]] = []
+        for zone in zone_values:
+            if not isinstance(zone, Mapping):
+                continue
+            temperature = _number(zone.get("temperature_c", zone.get("temp")))
+            raw_trips = zone.get("thermal_trip_points_c", zone.get("trip_points_c", ()))
+            if not isinstance(raw_trips, Sequence) or isinstance(raw_trips, (str, bytes)):
+                continue
+            trips = [trip for item in raw_trips if (trip := _number(item)) is not None and trip > 0]
+            if temperature is not None and trips:
+                pairs.append((temperature, min(trips)))
+        return max(pairs, key=lambda pair: pair[0] / pair[1]) if pairs else (None, None)
+
+    temperature = _number(metrics.get("temperature_c"))
+    raw_trips = metrics.get("thermal_trip_points_c") or ()
+    if not isinstance(raw_trips, Sequence) or isinstance(raw_trips, (str, bytes)):
+        return temperature, None
+    trips = [trip for item in raw_trips if (trip := _number(item)) is not None and trip > 0]
+    return (temperature, trips[0]) if len(trips) == 1 else (temperature, None)
 
 
 def analyze_thermal(metrics: Mapping[str, Any]) -> ThermalAssessment:
-    temperature = _number(metrics.get("temperature_c"))
-    trip_points = [_number(item) for item in (metrics.get("thermal_trip_points_c") or [])]
-    valid_trips = [item for item in trip_points if item is not None and item > 0]
-    trip = min(valid_trips) if valid_trips else None
-    load = _number(metrics.get("cpu_load"))
+    temperature, trip = _thermal_context(metrics)
+    load_percent = _cpu_load_percent(metrics)
     current = _number(metrics.get("cpu_frequency_hz") or metrics.get("scaling_cur_freq"))
     maximum = _number(metrics.get("cpu_max_frequency_hz") or metrics.get("scaling_max_freq"))
     ratio = current / maximum if current is not None and maximum and maximum > 0 else None
     cooling_values: Sequence[Any] = metrics.get("cooling_states") or ()
     cooling_active = any((_number(item) or 0) > 0 for item in cooling_values)
-    log_text = str(metrics.get("thermal_log") or "").lower()
+    thermal_log = metrics.get("thermal_log")
+    log_text = thermal_log.lower() if isinstance(thermal_log, str) else ""
     explicit_event = any(word in log_text for word in ("thrott", "overheat", "thermal limit", "critical temperature"))
-    high_load = load is not None and load >= 0.70
+    high_load = load_percent is not None and load_percent >= 70
     frequency_drop = ratio is not None and ratio <= 0.75
     at_trip = temperature is not None and trip is not None and temperature >= trip
     near_trip = temperature is not None and trip is not None and temperature >= trip * 0.90
@@ -62,10 +112,19 @@ def analyze_thermal(metrics: Mapping[str, Any]) -> ThermalAssessment:
         status = ThermalStatus.UNKNOWN
         if not reasons:
             reasons.append("insufficient temperature, trip point, frequency and cooling evidence")
-    return ThermalAssessment(
+    assessment = ThermalAssessment(
         status=status,
         reasons=tuple(reasons),
         temperature_c=temperature,
         trip_point_c=trip,
         frequency_ratio=ratio,
     )
+    logger.info(
+        "assessment=%s temperature=%s trip=%s frequency_ratio=%s reasons=%d",
+        status.value,
+        temperature,
+        trip,
+        ratio,
+        len(reasons),
+    )
+    return assessment

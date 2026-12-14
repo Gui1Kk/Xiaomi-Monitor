@@ -9,7 +9,6 @@ if not exist "%PYTHON_EXE%" (
 )
 "%PYTHON_EXE%" --version
 "%PYTHON_EXE%" -m ensurepip --upgrade >nul 2>&1
-"%PYTHON_EXE%" -m pip install --upgrade pip || exit /b 1
 "%PYTHON_EXE%" -m pip install -r requirements-dev.txt || exit /b 1
 "%PYTHON_EXE%" -m pytest || exit /b 1
 rem Prevent unrelated native toolchains on PATH from contaminating bundled DLL resolution.

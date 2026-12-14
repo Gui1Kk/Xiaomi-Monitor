@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from models import MonitorState, NetworkContext, PortStatus, RouterRole, RouterSnapshot
@@ -17,6 +19,8 @@ class FakeService:
                 prefix_length=24,
                 subnet="192.168.31.0/24",
                 gateway="192.168.31.1",
+                internet_probe_host="1.1.1.1",
+                internet_metrics={"available": True, "ping_ms": 20.0},
             ),
             routers=(
                 RouterSnapshot(
@@ -45,6 +49,22 @@ class FakeService:
         assert ip and password
         return self.state
 
+    async def test_read_only_endpoints(self):
+        return {"192.168.31.1": {"status": "AUTHENTICATION REQUIRED"}}
+
+    def history_rows(self, *, hours=24):
+        assert hours == 24
+        return [
+            {
+                "observed_at": (datetime.now(UTC) - timedelta(minutes=1)).isoformat(),
+                "router_ip": "192.168.31.1",
+                "metrics": {"ping_ms": 4.2, "memory_usage_percent": 25.0},
+            }
+        ]
+
+    def diagnostic_details(self):
+        return {"routers": {"192.168.31.1": {"authenticated": False}}}
+
     def export(self, path: Path, format: str = "json") -> None:
         path.write_text(format, encoding="utf-8")
 
@@ -62,8 +82,39 @@ def test_main_window_starts_and_renders_unavailable_as_na(qtbot, tmp_path):
     qtbot.waitUntil(lambda: window.state is not None, timeout=3_000)
 
     assert window.main_label.text() == "Main Router: BE3600"
+    assert window.internet_label.text() == "Internet: ONLINE"
     assert window.router_table.rowCount() == 1
+    assert "192.168.31.1 ping" in window.history
+    assert "192.168.31.1 ram_usage" in window.history
     assert "completed" in window.statusBar().currentMessage().lower()
 
+    window.test_read_only_endpoints()
+    qtbot.waitUntil(
+        lambda: "AUTHENTICATION REQUIRED" in window.diagnostics_text.toPlainText(),
+        timeout=3_000,
+    )
+
+    manual_calls = []
+    window.startup = lambda hosts=(): manual_calls.append(hosts)
+    window.manual_host_input.setText("192.168.31.238")
+    window._startup_manual()
+    assert manual_calls == [("192.168.31.238",)]
+
+    window.close()
+    assert service.closed
+
+
+def test_close_cancels_pending_background_startup(qtbot, tmp_path):
+    class SlowService(FakeService):
+        async def startup(self, manual_hosts=()):
+            await asyncio.sleep(5)
+            return self.state
+
+    service = SlowService()
+    store = ThermalExperimentStore(tmp_path / "slow-thermal.db")
+    window = MainWindow(service, store)
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.wait(150)
     window.close()
     assert service.closed

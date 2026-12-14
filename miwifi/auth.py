@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 import secrets
 import time
-from collections.abc import Mapping
+import uuid
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -21,6 +23,13 @@ class AuthAlgorithm(str, Enum):
 
 class AuthenticationError(RuntimeError):
     pass
+
+
+def _local_client_mac() -> str:
+    """Return the local machine MAC in the four-part MiWiFi nonce format."""
+    node = uuid.getnode()
+    as_hex = f"{node:012x}"
+    return ":".join(as_hex[index : index + 2] for index in range(0, 12, 2))
 
 
 def compute_password_hash(password: str, key: str, nonce: str, algorithm: AuthAlgorithm | str) -> str:
@@ -58,6 +67,12 @@ class AuthResult:
     algorithm: AuthAlgorithm
 
 
+@dataclass(frozen=True, slots=True)
+class _AttemptOutcome:
+    token: str | None = None
+    invalid_nonce: bool = False
+
+
 class MiWifiAuthenticator:
     """Authenticate at most twice: detected algorithm, then one alternate."""
 
@@ -67,21 +82,23 @@ class MiWifiAuthenticator:
         *,
         client: httpx.AsyncClient | None = None,
         timeout: float = 3.0,
+        client_mac_provider: Callable[[], str] = _local_client_mac,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self._client = client
+        self._client_mac_provider = client_mac_provider
+        self._sleep = sleep
 
-    async def _challenge(self, init_info: Mapping[str, Any]) -> tuple[str, str]:
+    async def _challenge(self, init_info: Mapping[str, Any]) -> str:
         key = _deep_find(init_info, {"key", "encryptkey", "encrypt_key"})
-        device_id = _deep_find(init_info, {"deviceid", "device_id", "routerid", "router_id"})
-        if key and device_id:
-            return key, device_id
+        if key:
+            return key
         client = self._client or httpx.AsyncClient(verify=False, trust_env=False)
         owns_client = self._client is None
         patterns = {
             "key": r"(?:['\"]?key['\"]?\s*[:=]\s*['\"])([^'\"]+)",
-            "device": r"(?:['\"]?deviceId['\"]?\s*[:=]\s*['\"])([^'\"]+)",
         }
         request_error: httpx.HTTPError | None = None
         try:
@@ -96,11 +113,9 @@ class MiWifiAuthenticator:
                     request_error = exc
                     continue
                 key_match = re.search(patterns["key"], response.text, re.IGNORECASE)
-                device_match = re.search(patterns["device"], response.text, re.IGNORECASE)
                 key = key or (key_match.group(1) if key_match else None)
-                device_id = device_id or (device_match.group(1) if device_match else None)
-                if key and device_id:
-                    return key, device_id
+                if key:
+                    return key
         finally:
             if owns_client:
                 await client.aclose()
@@ -113,40 +128,75 @@ class MiWifiAuthenticator:
     async def authenticate(self, password: str, init_info: Mapping[str, Any]) -> AuthResult:
         if not password:
             raise AuthenticationError("an administrative password is required")
-        key, device_id = await self._challenge(init_info)
-        nonce = f"0_{device_id}_{int(time.time())}_{secrets.randbelow(10_000)}"
+        key = await self._challenge(init_info)
         preferred = expected_algorithm(init_info)
         alternate = AuthAlgorithm.SHA1 if preferred is AuthAlgorithm.SHA256 else AuthAlgorithm.SHA256
         client = self._client or httpx.AsyncClient(verify=False, trust_env=False)
         owns_client = self._client is None
         try:
             for algorithm in (preferred, alternate):
-                password_hash = compute_password_hash(password, key, nonce, algorithm)
-                result = await self._attempt(client, nonce, password_hash)
-                if result:
-                    return AuthResult(stok=result, algorithm=algorithm)
+                nonce_retried = False
+                while True:
+                    nonce = self._generate_nonce()
+                    password_hash = compute_password_hash(password, key, nonce, algorithm)
+                    result = await self._attempt(client, nonce, password_hash)
+                    if result.token:
+                        return AuthResult(stok=result.token, algorithm=algorithm)
+                    if result.invalid_nonce and not nonce_retried:
+                        nonce_retried = True
+                        await self._sleep(2.0)
+                        continue
+                    if result.invalid_nonce:
+                        raise AuthenticationError("login rejected a fresh nonce after one retry")
+                    break
         finally:
             if owns_client:
                 await client.aclose()
         raise AuthenticationError("authentication rejected after detected algorithm and one fallback")
 
-    async def _attempt(self, client: httpx.AsyncClient, nonce: str, password_hash: str) -> str | None:
+    def _generate_nonce(self) -> str:
+        client_mac = self._client_mac_provider().strip().lower().replace("-", ":")
+        if not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", client_mac):
+            raise AuthenticationError("could not determine a valid local client MAC for login")
+        random_part = secrets.randbelow(9_000) + 1_000
+        return f"0_{client_mac}_{int(time.time())}_{random_part}"
+
+    async def _attempt(
+        self, client: httpx.AsyncClient, nonce: str, password_hash: str
+    ) -> _AttemptOutcome:
         payload = {"username": "admin", "password": password_hash, "nonce": nonce, "logtype": "2"}
         # This is the login endpoint paired with the working LuCI init_info path.
         # Keeping one POST per algorithm guarantees a maximum of two login tries.
         path = "/cgi-bin/luci/api/xqsystem/login"
         try:
             response = await client.post(self.base_url + path, data=payload, timeout=self.timeout)
-        except httpx.HTTPError:
-            return None
+        except httpx.HTTPError as exc:
+            # A timeout may happen after the router accepted the request.
+            # Do not send an alternate login attempt unless the firmware
+            # explicitly rejected the first algorithm.
+            raise AuthenticationError(f"login transport failed: {type(exc).__name__}") from exc
         if response.status_code in {401, 403}:
-            return None
+            return _AttemptOutcome()
+        try:
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise AuthenticationError(
+                f"login endpoint failed: HTTP {response.status_code}"
+            ) from exc
         try:
             body = response.json()
         except ValueError:
             body = {}
+        if isinstance(body, Mapping):
+            code = body.get("code")
+            if code in {1582, "1582"}:
+                return _AttemptOutcome(invalid_nonce=True)
+            if code in {401, 403, -6, "401", "403", "-6"}:
+                return _AttemptOutcome()
+            if code not in {None, 0, "0"}:
+                raise AuthenticationError(f"login endpoint returned code {code}")
         token = _deep_find(body, {"token", "stok"}) if isinstance(body, Mapping) else None
         if not token:
             match = re.search(r"[;/]stok=([^/;?]+)", response.text)
             token = match.group(1) if match else None
-        return token
+        return _AttemptOutcome(token=token)

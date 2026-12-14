@@ -13,36 +13,36 @@ escopo indicado; `PARTIAL`/`UNVERIFIED` não são aprovação do requisito.
 | R-005 | Identificar BE3600/BE5000 por resposta real | `diagnostics/service.py` | serviço live | real | PASS | `docs/runtime-smoke.json` | Identidade não depende de hostname |
 | R-006 | Não promover BE5000 a MAIN por proximidade/gateway | `discovery/routers.py` | regressão + live | simulado/real | PASS | `tests/test_candidates.py` | `child_router=0` permanece ambíguo |
 | R-007 | Determinar MAIN/NODE por topologia explícita | `discovery/routers.py` | revisão + live | review/real | PARTIAL | `docs/runtime-smoke.json` | Topologia autenticada não foi obtida |
-| R-008 | Descobrir futuros nós sem editar código | `discovery/routers.py` | revisão | review | PASS | `discovery/` | Depende dos endpoints que cada firmware expuser |
-| R-009 | SHA-1/SHA-256 com um único fallback | `miwifi/auth.py` | testes de fórmula/fallback | simulado atual | PASS | `tests/test_core.py` | Login real pós-correção ainda não confirmado |
+| R-008 | Descobrir futuros nós sem editar código | `discovery/routers.py`, `diagnostics/service.py` | regressão + revisão | simulado/review | PARTIAL | `tests/test_candidates.py` | Expansão controlada por IP/MAC da topologia foi implementada, mas ainda não exercitada com topologia real autenticada |
+| R-009 | SHA-1/SHA-256 com um único fallback | `miwifi/auth.py` | testes de fórmula/fallback + tentativa manual | simulado/real | PARTIAL | `tests/test_core.py` | A tentativa real alcançou o fluxo de login, mas foi rejeitada; compatibilidade do firmware 1.0.87 não foi comprovada |
 | R-010 | Solicitar senha, não `stok`, e não persistir segredo | `ui/main_window.py`, `diagnostics/service.py` | revisão + sanitização | review/simulado | PASS | `storage/database.py`, logs filtrados | Não há cofre persistente; senha vive só na sessão |
-| R-011 | Renovar sessão uma vez após 401 | `miwifi/client.py` | teste de ciclo 401 | simulado atual | PASS | `tests/test_core.py` | Não exercitado contra os roteadores reais |
+| R-011 | Renovar sessão uma vez após 401 | `miwifi/client.py` | teste concorrente de ciclo 401 | simulado atual | PASS | `tests/test_core.py` | Single-flight comprovado por teste; não exercitado contra os roteadores reais |
 | R-012 | Distinguir timeout, offline, endpoint ausente e senha rejeitada | collectors/client/service | testes + revisão | simulado atual | PASS | `tests/test_core.py`, `diagnostics/service.py` | Mensagens dependem do firmware |
 | R-013 | Collectors independentes e tolerantes a falhas | `collectors/api.py` | teste de collector quebrado | simulado atual | PASS | `tests/test_core.py` | Cobertura live limitada sem login |
 | R-014 | Preservar zero e representar ausência como N/A | `collectors/api.py`, `models.py` | teste missing/zero | simulado atual | PASS | `tests/test_core.py` | — |
 | R-015 | Coletar sistema/WAN/Mesh/dispositivos sem endpoints sensíveis | `collectors/api.py` | revisão de allowlist | review | PASS | `docs/endpoint-catalog.json` | `wifi_detail_all` não é padrão |
 | R-016 | Probes passivos 22/23/80/443 | `discovery/ports.py` | descoberta live | real | PASS | `docs/runtime-smoke.json` | 22/23 ficaram `FILTERED/UNKNOWN`, não “closed” |
-| R-017 | SSH/Telnet somente quando já disponíveis | `ssh/collector.py`, UI | revisão + portas live | review/real | PASS | `ssh/collector.py`, `docs/live-network-report.md` | Nenhuma credencial SSH foi usada |
+| R-017 | SSH/Telnet somente quando já disponíveis | `ssh/collector.py`, serviço, UI | testes + revisão + portas live | simulado/review/real | PARTIAL | `ssh/collector.py`, `tests/test_core.py` | Collector, fingerprint aprovado e normalização estão integrados; live bloqueado porque 22/23 não estavam abertos |
 | R-018 | Thermal diagnosis multissinal e conservador | `thermal/analyzer.py` | testes de níveis térmicos | simulado atual | PASS | `tests/test_core.py`, `tests/test_thermal_experiments.py` | Telemetria interna live indisponível |
 | R-019 | Não declarar throttling por temperatura isolada | `thermal/analyzer.py` | regressão | simulado atual | PASS | `tests/test_core.py` | — |
-| R-020 | Medir ping, perda, jitter e HTTP separadamente | `collectors/external.py` | serviço live | real | PASS | `docs/runtime-smoke.json` | Amostra é um ciclo, não soak de 24 h |
+| R-020 | Medir ping, perda, jitter e HTTP separadamente para LAN e Internet | `collectors/external.py`, `diagnostics/service.py` | serviço live | real | PASS | `docs/runtime-smoke.json` | Internet e roteadores têm resultados distintos; amostra é um ciclo, não soak de 24 h |
 | R-021 | UI desktop com dashboard, cards e estados N/A/offline | `xiaomi_mesh_monitor/ui/` | UI smoke + revisão | simulado/review | PARTIAL | `tests/test_ui_smoke.py` | Ainda falta revisão visual independente em todos os estados |
-| R-022 | Histórico SQLite, retenção e exportação sanitizada | `storage/database.py` | testes de persistência/export | simulado atual | PASS | `tests/test_core.py` | — |
+| R-022 | Histórico SQLite, retenção, reidratação e exportação sanitizada | storage/service/UI | testes + dois ciclos do EXE | simulado/real | PASS | `tests/test_core.py`, `tests/test_ui_smoke.py`, `history.db` local | 58 snapshots dos dois roteadores permaneceram após reabertura; DB local não é versionado |
 | R-023 | Gráficos em 5m/30m/1h/6h/24h e alertas | `xiaomi_mesh_monitor/ui/main_window.py` | revisão + UI smoke | review/simulado | PARTIAL | `tests/test_ui_smoke.py` | Falta validação manual extensa de layout |
 | R-024 | Abrir Web UI/SSH/Telnet com habilitação condicional | `xiaomi_mesh_monitor/ui/main_window.py` | revisão | review | PASS | `xiaomi_mesh_monitor/ui/main_window.py` | Não abriu terminal SSH/Telnet porque portas não estavam abertas |
 | R-025 | Startup automático e endereço manual de fallback | `diagnostics/service.py`, UI | testes + revisão | simulado/review | PASS | `tests/test_core.py` | — |
 | R-026 | Cadência conservadora | `diagnostics/service.py`, `collectors/api.py` | teste de rate/cadência | simulado atual | PASS | `tests/test_core.py` | — |
 | R-027 | Sessões térmicas A/B sem carga destrutiva | `xiaomi_mesh_monitor/app/thermal_experiments.py` | testes | simulado atual | PASS | `tests/test_thermal_experiments.py` | Throughput é explicitamente opcional |
 | R-028 | Logs separados sem segredos e paths por usuário | `xiaomi_mesh_monitor/app/` | revisão + teste UI | review/simulado | PASS | `xiaomi_mesh_monitor/app/logging_setup.py` | Logs locais existentes não fazem parte do commit |
-| R-029 | Dependências reproduzíveis e build documentado | `requirements*.txt`, `pyproject.toml`, `build.bat` | instalação/build | real/review | PASS | `cmd /c build.bat`, exit code 0 | Dependências com operadores `>=` ainda permitem drift futuro |
+| R-029 | Dependências reproduzíveis e build documentado | `requirements*.txt`, `pyproject.toml`, `build.bat` | instalação/build | real/review | PASS | `cmd /c build.bat`, exit code 0 | Dependências diretas estão fixadas; transitivas ainda não possuem lock com hashes e a instalação depende da rede |
 | R-030 | EXE inicia, permanece responsivo e fecha/reabre | `launcher.py`, spec | smoke de processo | real atual | PASS | `dist/XiaomiMeshMonitor.exe`, SHA-256 registrado no relatório | Não assinado digitalmente |
 | R-031 | Relatório para AntiGravity e prompt mestre | `docs/*.md` | inspeção de arquivos | review | PARTIAL | `docs/ANTIGRAVITY_EXTREME_REVIEW_PROMPT.md` | Relatórios de `docs/antigravity/` serão produzidos pela auditoria |
 | R-032 | Repositório Git remoto criado e publicado | Git | `git push origin main` | real atual | PASS | `git@github.com:Gui1Kk/Xiaomi-Monitor.git`, branch `main` | Repositório privado; commit remoto verificado |
 
 ## Leitura do gate
 
-Esta matriz não autoriza `APPROVED`. Os itens R-007, R-009, R-021, R-023 e
-R-031 exigem validação ou integração adicional. O
+Esta matriz não autoriza `APPROVED`. Os itens R-007, R-008, R-009, R-017,
+R-021, R-023 e R-031 exigem validação ou integração adicional. O
 AntiGravity deve repetir a auditoria contra o estado final, atualizar esta
 matriz ou criar a própria matriz em `docs/antigravity/TEST_REPORT.md` e usar
 `FINAL_VERDICT=RETURN_TO_CODEX` se qualquer requisito essencial permanecer

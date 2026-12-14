@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import ipaddress
 import json
 import logging
 import subprocess
@@ -39,11 +40,35 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from storage import sanitize
 from xiaomi_mesh_monitor.app.paths import export_dir
 from xiaomi_mesh_monitor.app.thermal_experiments import ThermalExperimentStore
-from xiaomi_mesh_monitor.ui.widgets import RouterCard, as_mapping, display, nested
+from xiaomi_mesh_monitor.ui.widgets import (
+    RouterCard,
+    as_mapping,
+    canonical_cpu_load_percent,
+    display,
+    nested,
+)
 
 logger = logging.getLogger(__name__)
+
+HISTORY_METRICS: dict[str, tuple[str, ...]] = {
+    "temperature": ("metrics.temperature", "metrics.temperature_c"),
+    "cpu_load": ("metrics.cpu_load_percent", "metrics.cpu_load"),
+    "cpu_frequency": (
+        "metrics.cpu_frequency_hz",
+        "metrics.cpu_frequency",
+        "metrics.cpu_frequency_mhz",
+    ),
+    "ram_usage": ("metrics.memory_usage_percent", "metrics.ram_usage_percent"),
+    "wan_rx": ("metrics.wan_rx_bps",),
+    "wan_tx": ("metrics.wan_tx_bps",),
+    "mesh_link": ("metrics.mesh_link_rate", "metrics.link_rate"),
+    "rssi": ("metrics.rssi", "metrics.mesh_rssi"),
+    "ping": ("metrics.ping", "metrics.ping_ms"),
+    "loss": ("metrics.packet_loss", "metrics.packet_loss_percent"),
+}
 
 
 class Bridge(QObject):
@@ -57,6 +82,9 @@ class Bridge(QObject):
         self.thread = threading.Thread(
             target=self._run_loop, name="monitor-service", daemon=True
         )
+        self._futures: set[Future[Any]] = set()
+        self._futures_lock = threading.Lock()
+        self._shutting_down = False
         self.thread.start()
 
     def _run_loop(self) -> None:
@@ -64,7 +92,11 @@ class Bridge(QObject):
         self.loop.run_forever()
 
     def submit(self, operation: str, function: Callable[[], Any]) -> None:
+        if self._shutting_down:
+            return
         future = asyncio.run_coroutine_threadsafe(self._execute(function), self.loop)
+        with self._futures_lock:
+            self._futures.add(future)
         future.add_done_callback(lambda result: self._done(operation, result))
 
     @staticmethod
@@ -73,6 +105,10 @@ class Bridge(QObject):
         return await result if inspect.isawaitable(result) else result
 
     def _done(self, operation: str, future: Future[Any]) -> None:
+        with self._futures_lock:
+            self._futures.discard(future)
+        if future.cancelled() or self._shutting_down:
+            return
         try:
             self.completed.emit(operation, future.result())
         except Exception as exc:  # Qt boundary: report without crashing the GUI
@@ -80,6 +116,11 @@ class Bridge(QObject):
             self.failed.emit(operation, f"{type(exc).__name__}: {exc}")
 
     def shutdown(self) -> None:
+        self._shutting_down = True
+        with self._futures_lock:
+            pending = tuple(self._futures)
+        for future in pending:
+            future.cancel()
         try:
             close_result = asyncio.run_coroutine_threadsafe(
                 self._execute(self.service.close), self.loop
@@ -103,7 +144,9 @@ class MainWindow(QMainWindow):
         self.state: Any = None
         self.busy = False
         self.active_test: tuple[str, str] | None = None
+        self.pending_ssh_ip: str | None = None
         self.history: dict[str, list[tuple[float, float]]] = {}
+        self.history_loaded = False
         self.settings = QSettings("Gui1Kk", "XiaomiMeshMonitor")
 
         self.setWindowTitle("Xiaomi Mesh Monitor")
@@ -197,15 +240,24 @@ class MainWindow(QMainWindow):
         controls = QHBoxLayout()
         for label, callback in (
             ("RESCAN NETWORK", self.startup),
-            ("REFRESH MESH", self.refresh),
+            ("REFRESH MESH", self.refresh_mesh),
             ("REAUTHENTICATE", self._reauthenticate_selected),
-            ("TEST ALL READ-ONLY ENDPOINTS", self.refresh),
+            ("TEST ALL READ-ONLY ENDPOINTS", self.test_read_only_endpoints),
         ):
             button = QPushButton(label)
-            button.clicked.connect(callback)
+            button.clicked.connect(lambda _checked=False, action=callback: action())
             controls.addWidget(button)
         controls.addStretch()
         layout.addLayout(controls)
+
+        manual = QHBoxLayout()
+        self.manual_host_input = QLineEdit()
+        self.manual_host_input.setPlaceholderText("Manual private IPv4 fallback (optional)")
+        manual.addWidget(self.manual_host_input)
+        manual_button = QPushButton("RESCAN WITH MANUAL IP")
+        manual_button.clicked.connect(self._startup_manual)
+        manual.addWidget(manual_button)
+        layout.addLayout(manual)
 
         splitter = QSplitter()
         self.network_table = QTableWidget(0, 2)
@@ -290,11 +342,25 @@ class MainWindow(QMainWindow):
         layout.addStretch()
         return page
 
-    def startup(self) -> None:
+    def startup(self, manual_hosts: tuple[str, ...] = ()) -> None:
         if self.busy:
             return
         self._set_busy(True, "Discovering local network and Xiaomi routers…")
-        self.bridge.submit("startup", lambda: self.service.startup(manual_hosts=()))
+        self.bridge.submit("startup", lambda: self.service.startup(manual_hosts=manual_hosts))
+
+    def _startup_manual(self) -> None:
+        value = self.manual_host_input.text().strip()
+        try:
+            address = ipaddress.ip_address(value)
+        except ValueError:
+            QMessageBox.warning(self, "Invalid address", "Enter a valid private IPv4 address.")
+            return
+        if not isinstance(address, ipaddress.IPv4Address) or not address.is_private:
+            QMessageBox.warning(
+                self, "Invalid address", "Manual fallback must be a private IPv4 address."
+            )
+            return
+        self.startup((str(address),))
 
     def refresh(self) -> None:
         if self.busy:
@@ -302,20 +368,88 @@ class MainWindow(QMainWindow):
         self._set_busy(True, "Refreshing read-only collectors…")
         self.bridge.submit("refresh", lambda: self.service.refresh(passwords=None))
 
+    def refresh_mesh(self) -> None:
+        if self.busy:
+            return
+        self._set_busy(True, "Refreshing Mesh topology…")
+        operation = getattr(self.service, "refresh_mesh", self.service.refresh)
+        self.bridge.submit("refresh_mesh", operation)
+
+    def test_read_only_endpoints(self) -> None:
+        if self.busy:
+            return
+        self._set_busy(True, "Testing audited read-only endpoint allowlist…")
+        self.bridge.submit("test_endpoints", self.service.test_read_only_endpoints)
+
     def _set_busy(self, busy: bool, message: str) -> None:
         self.busy = busy
         self.statusBar().showMessage(message)
 
     def _operation_complete(self, operation: str, result: Any) -> None:
+        if operation == "ssh_fingerprint":
+            # Keep refresh/rescan locked while the modal trust and credential
+            # prompts are active; nested Qt event loops can otherwise fire the timer.
+            self._set_busy(True, "SSH host key received; awaiting confirmation…")
+            ip = self.pending_ssh_ip
+            fingerprint = str(result)
+            if not ip:
+                self._set_busy(False, "SSH collection cancelled")
+                return
+            answer = QMessageBox.question(
+                self,
+                "Verify SSH host key",
+                f"Router: {ip}\nFingerprint: {fingerprint}\n\nTrust this fingerprint for this session?",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                self.pending_ssh_ip = None
+                self._set_busy(False, "SSH collection cancelled")
+                return
+            username, accepted = QInputDialog.getText(
+                self, "SSH collection", f"SSH username for {ip}:", text="root"
+            )
+            if not accepted or not username:
+                self.pending_ssh_ip = None
+                self._set_busy(False, "SSH collection cancelled")
+                return
+            password, accepted = QInputDialog.getText(
+                self,
+                "SSH collection",
+                f"SSH password for {ip}:\nStored in memory only.",
+                QLineEdit.EchoMode.Password,
+            )
+            if not accepted or not password:
+                self.pending_ssh_ip = None
+                self._set_busy(False, "SSH collection cancelled")
+                return
+            self._set_busy(True, f"Collecting read-only SSH telemetry from {ip}…")
+            self.bridge.submit(
+                "ssh_collect",
+                lambda: self.service.collect_ssh(ip, username, password, fingerprint),
+            )
+            return
         self._set_busy(False, f"{operation.capitalize()} completed")
+        if operation == "test_endpoints":
+            self.diagnostics_text.setPlainText(json.dumps(result, default=str, indent=2))
+            return
         if result is not None:
             self.state = result
             self._render_state()
+        if operation == "ssh_collect":
+            self.pending_ssh_ip = None
+        if operation == "startup" and not self.history_loaded:
+            rows = getattr(self.service, "history_rows", lambda **_kwargs: [])(hours=24)
+            self._load_persisted_history(rows)
+            self.history_loaded = True
+            self._draw_history(300)
+        if operation == "authenticate":
+            QTimer.singleShot(0, self.refresh)
         if operation == "startup" and not self.refresh_timer.isActive():
             self.refresh_timer.start()
 
     def _operation_failed(self, operation: str, message: str) -> None:
         self._set_busy(False, f"{operation.capitalize()} failed: {message}")
+        if operation in {"ssh_fingerprint", "ssh_collect"}:
+            self.pending_ssh_ip = None
         self.diagnostics_text.appendPlainText(
             f"{datetime.now(UTC).isoformat()} {operation}: {message}"
         )
@@ -332,9 +466,23 @@ class MainWindow(QMainWindow):
             (r for r in routers if "MAIN" in str(nested(as_mapping(r), "role")).upper()), None
         )
         nodes = [r for r in routers if "NODE" in str(nested(as_mapping(r), "role")).upper()]
-        internet = nested(network, "internet_available", "internet")
-        self.internet_label.setText(f"Internet: {display(internet)}")
-        self.mesh_label.setText(f"Mesh: {'DETECTED' if len(routers) > 1 else 'UNKNOWN'}")
+        internet = nested(
+            network, "internet_metrics.available", "internet_available", "internet"
+        )
+        self.internet_label.setText(
+            f"Internet: {'ONLINE' if internet is True else 'OFFLINE' if internet is False else 'N/A'}"
+        )
+        explicit_roles = [
+            str(nested(as_mapping(router), "role")).upper() for router in routers
+        ]
+        mesh_confirmed = any("MAIN" in role or "NODE" in role for role in explicit_roles)
+        if mesh_confirmed:
+            mesh_text = "CONFIRMED"
+        elif len(routers) > 1:
+            mesh_text = f"UNCONFIRMED ({len(routers)} Xiaomi routers)"
+        else:
+            mesh_text = "UNKNOWN"
+        self.mesh_label.setText(f"Mesh: {mesh_text}")
         self.main_label.setText(
             f"Main Router: {display(nested(as_mapping(main), 'identity.model', 'model', 'identity.ip', 'ip'))}"
         )
@@ -353,6 +501,7 @@ class MainWindow(QMainWindow):
             card = RouterCard(router)
             card.open_web.connect(self.open_web)
             card.open_ssh.connect(self.open_ssh)
+            card.collect_ssh.connect(self.start_ssh_collection)
             card.open_telnet.connect(self.open_telnet)
             card.raw_api.connect(self.show_raw)
             card.authenticate.connect(self.authenticate)
@@ -360,6 +509,7 @@ class MainWindow(QMainWindow):
             self._record_history(router)
         self.dashboard_layout.addStretch()
         self._render_diagnostics(network, routers, state.get("diagnostics"))
+        self._record_internet_history(network)
         self._draw_history(300)
         self._evaluate_alerts(routers)
         if self.active_test:
@@ -394,27 +544,56 @@ class MainWindow(QMainWindow):
             )
             for column, value in enumerate(values):
                 self.router_table.setItem(row, column, QTableWidgetItem(display(value)))
-        self.diagnostics_text.setPlainText(json.dumps(diagnostics or {}, default=str, indent=2))
+        details = getattr(self.service, "diagnostic_details", dict)()
+        self.diagnostics_text.setPlainText(
+            json.dumps(
+                {"messages": diagnostics or (), "service": details},
+                default=str,
+                indent=2,
+            )
+        )
 
     def _record_history(self, router: Any) -> None:
         data = as_mapping(router)
         ip = str(nested(data, "identity.ip", "ip") or "unknown")
         now = datetime.now(UTC).timestamp()
-        for metric, paths in {
-            "temperature": ("metrics.temperature", "metrics.temperature_c"),
-            "cpu": ("metrics.cpu_load", "metrics.cpu_load_percent"),
-            "ping": ("metrics.ping", "metrics.ping_ms"),
-            "loss": ("metrics.packet_loss", "metrics.packet_loss_percent"),
-            "rssi": ("metrics.rssi", "metrics.mesh_rssi"),
-        }.items():
-            value = nested(data, *paths)
+        for metric, paths in HISTORY_METRICS.items():
+            value = canonical_cpu_load_percent(data) if metric == "cpu_load" else nested(data, *paths)
             if isinstance(value, (int, float)):
-                series = self.history.setdefault(f"{ip} {metric}", [])
-                series.append((now, float(value)))
-                cutoff = now - 86_400
-                self.history[f"{ip} {metric}"] = [
-                    sample for sample in series if sample[0] >= cutoff
-                ]
+                self._append_history(f"{ip} {metric}", now, float(value))
+
+    def _record_internet_history(self, network: dict[str, Any]) -> None:
+        metrics = as_mapping(network.get("internet_metrics"))
+        now = datetime.now(UTC).timestamp()
+        for name in ("ping_ms", "packet_loss_percent", "jitter_ms", "http_response_ms"):
+            value = metrics.get(name)
+            if isinstance(value, (int, float)):
+                self._append_history(f"Internet {name}", now, float(value))
+
+    def _load_persisted_history(self, rows: list[dict[str, Any]]) -> None:
+        for row in rows:
+            try:
+                timestamp = datetime.fromisoformat(str(row["observed_at"])).timestamp()
+            except (KeyError, TypeError, ValueError):
+                continue
+            ip = str(row.get("router_ip") or "unknown")
+            data = {"metrics": as_mapping(row.get("metrics"))}
+            for metric, paths in HISTORY_METRICS.items():
+                value = (
+                    canonical_cpu_load_percent(data)
+                    if metric == "cpu_load"
+                    else nested(data, *paths)
+                )
+                if isinstance(value, (int, float)):
+                    self._append_history(f"{ip} {metric}", timestamp, float(value))
+
+    def _append_history(self, name: str, timestamp: float, value: float) -> None:
+        series = self.history.setdefault(name, [])
+        sample = (timestamp, value)
+        if sample not in series:
+            series.append(sample)
+        cutoff = datetime.now(UTC).timestamp() - 86_400
+        self.history[name] = sorted(item for item in series if item[0] >= cutoff)
 
     def _draw_history(self, seconds: int) -> None:
         self.plot.clear()
@@ -454,8 +633,8 @@ class MainWindow(QMainWindow):
             candidates = (
                 ("temperature_warning", metrics.get("temperature_c"), ">="),
                 ("temperature_critical", metrics.get("temperature_c"), ">="),
-                ("cpu_load", metrics.get("cpu_load_percent", metrics.get("cpu_load")), ">="),
-                ("ram_usage", metrics.get("ram_usage_percent"), ">="),
+                ("cpu_load", canonical_cpu_load_percent(data), ">="),
+                ("ram_usage", metrics.get("memory_usage_percent"), ">="),
                 ("packet_loss", metrics.get("packet_loss_percent"), ">="),
                 ("mesh_rssi", metrics.get("mesh_rssi", metrics.get("rssi")), "<="),
             )
@@ -476,6 +655,13 @@ class MainWindow(QMainWindow):
     def open_ssh(self, ip: str) -> None:
         if ip:
             self._open_terminal(["ssh", f"root@{ip}"])
+
+    def start_ssh_collection(self, ip: str) -> None:
+        if self.busy or not ip:
+            return
+        self.pending_ssh_ip = ip
+        self._set_busy(True, f"Reading SSH host fingerprint from {ip}…")
+        self.bridge.submit("ssh_fingerprint", lambda: self.service.ssh_fingerprint(ip))
 
     def open_telnet(self, ip: str) -> None:
         if ip:
@@ -502,19 +688,30 @@ class MainWindow(QMainWindow):
         dialog = QMessageBox(self)
         dialog.setWindowTitle(f"Read-only data — {ip}")
         dialog.setText("Discovered, sanitized router data")
-        dialog.setDetailedText(json.dumps(data, default=str, indent=2))
+        dialog.setDetailedText(json.dumps(sanitize(data), default=str, indent=2))
         dialog.exec()
 
     def authenticate(self, ip: str) -> None:
-        password, accepted = QInputDialog.getText(
-            self,
-            "Router authentication",
-            f"Administrative password for {ip}:\nStored in memory only.",
-            QLineEdit.EchoMode.Password,
-        )
+        if self.busy:
+            return
+        # QInputDialog runs a nested event loop, so lock refresh/rescan before
+        # opening it rather than only after the user submits credentials.
+        self._set_busy(True, f"Awaiting authentication for {ip}…")
+        try:
+            password, accepted = QInputDialog.getText(
+                self,
+                "Router authentication",
+                f"Administrative password for {ip}:\nStored in memory only.",
+                QLineEdit.EchoMode.Password,
+            )
+        except BaseException:
+            self._set_busy(False, "Authentication cancelled")
+            raise
         if accepted and password:
             self._set_busy(True, f"Authenticating {ip}…")
             self.bridge.submit("authenticate", lambda: self.service.reauthenticate(ip, password))
+        else:
+            self._set_busy(False, "Authentication cancelled")
 
     def _reauthenticate_selected(self) -> None:
         row = self.router_table.currentRow()

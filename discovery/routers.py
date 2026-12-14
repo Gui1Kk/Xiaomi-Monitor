@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -25,6 +27,38 @@ XIAOMI_FIELDS = frozenset(
         "isSupportMesh",
         "mesh_nodes",
         "newEncryptMode",
+    }
+)
+logger = logging.getLogger("xiaomi_mesh_monitor.discovery")
+
+_IDENTITY_KEYS = frozenset(
+    {"routerid", "router_id", "deviceid", "device_id", "mac", "macaddress", "mac_address"}
+)
+_CONTROLLER_KEYS = frozenset(
+    {"controller", "controllerid", "controller_id", "main_router_id", "root", "rootid", "root_id"}
+)
+_ROUTER_CONTAINER_KEYS = frozenset(
+    {"access_points", "aps", "leafs", "mesh_nodes", "nodes", "routers"}
+)
+_ROUTER_KIND_KEYS = frozenset(
+    {"device_type", "devicetype", "kind", "mesh_role", "meshrole", "node_role", "role", "type"}
+)
+_ROUTER_KINDS = frozenset(
+    {
+        "access point",
+        "access_point",
+        "ap",
+        "cap",
+        "child",
+        "controller",
+        "main",
+        "mesh node",
+        "mesh_node",
+        "node",
+        "re",
+        "root",
+        "router",
+        "satellite",
     }
 )
 
@@ -71,7 +105,110 @@ def _as_bool(value: Any) -> bool | None:
     return None
 
 
-def classify_router(info: Mapping[str, Any], topology: Mapping[str, Any] | None = None) -> tuple[RouterRole, tuple[str, ...]]:
+def _normalize_identifier(value: Any) -> str | None:
+    if not isinstance(value, (str, int)) or isinstance(value, bool):
+        return None
+    normalized = str(value).strip().casefold()
+    if not normalized:
+        return None
+    if re.fullmatch(r"(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}", normalized):
+        return normalized.replace(":", "").replace("-", "")
+    return normalized
+
+
+def _direct_value(data: Mapping[str, Any], *keys: str) -> Any:
+    wanted = {key.casefold() for key in keys}
+    return next((value for key, value in data.items() if str(key).casefold() in wanted), None)
+
+
+def _record_identifiers(record: Mapping[str, Any]) -> set[str]:
+    identifiers = {
+        normalized
+        for key, value in record.items()
+        if str(key).casefold() in _IDENTITY_KEYS
+        and (normalized := _normalize_identifier(value)) is not None
+    }
+    identity = _direct_value(record, "identity")
+    if isinstance(identity, Mapping):
+        identifiers.update(_record_identifiers(identity))
+    return identifiers
+
+
+def _router_identifiers(info: Mapping[str, Any]) -> set[str]:
+    identifiers = _record_identifiers(info)
+    data = _direct_value(info, "data")
+    if isinstance(data, Mapping):
+        identifiers.update(_record_identifiers(data))
+    return identifiers
+
+
+def _iter_mappings(value: Any):
+    if isinstance(value, Mapping):
+        yield value
+        for child in value.values():
+            yield from _iter_mappings(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _iter_mappings(child)
+
+
+def _topology_record(
+    topology: Mapping[str, Any], self_ids: set[str]
+) -> Mapping[str, Any] | None:
+    if not self_ids:
+        return None
+    return next(
+        (record for record in _iter_mappings(topology) if _record_identifiers(record) & self_ids),
+        None,
+    )
+
+
+def _controller_identifiers(topology: Mapping[str, Any]) -> set[str]:
+    identifiers: set[str] = set()
+    for record in _iter_mappings(topology):
+        for key, value in record.items():
+            if str(key).casefold() not in _CONTROLLER_KEYS:
+                continue
+            if isinstance(value, Mapping):
+                identifiers.update(_record_identifiers(value))
+            elif (normalized := _normalize_identifier(value)) is not None:
+                identifiers.add(normalized)
+    return identifiers
+
+
+def _same_ip(value: Any, expected: str | None) -> bool:
+    if not isinstance(value, str) or expected is None:
+        return False
+    try:
+        return ipaddress.ip_address(value.strip()) == ipaddress.ip_address(expected.strip())
+    except ValueError:
+        return False
+
+
+def _tree_role(topology: Mapping[str, Any], self_ip: str | None) -> RouterRole | None:
+    """Recognize only explicit root-to-leaf membership in topology trees."""
+    if self_ip is None:
+        return None
+    for record in _iter_mappings(topology):
+        leafs = _direct_value(record, "leafs")
+        if not isinstance(leafs, list):
+            continue
+        if _same_ip(_direct_value(record, "ip", "ipv4"), self_ip):
+            return RouterRole.MAIN
+        for leaf in leafs:
+            if isinstance(leaf, Mapping) and _same_ip(
+                _direct_value(leaf, "ip", "ipv4"), self_ip
+            ):
+                return RouterRole.NODE
+    return None
+
+
+def classify_router(
+    info: Mapping[str, Any],
+    topology: Mapping[str, Any] | None = None,
+    *,
+    self_ip: str | None = None,
+) -> tuple[RouterRole, tuple[str, ...]]:
     """Classify only from explicit router/topology evidence, never IP/model/order."""
     evidence: list[str] = []
     child = _as_bool(_find_value(info, "child_router", "isChild", "is_child"))
@@ -87,15 +224,47 @@ def classify_router(info: Mapping[str, Any], topology: Mapping[str, Any] | None 
         evidence.append(f"router reports explicit mesh role {role_text}")
         return RouterRole.MAIN, tuple(evidence)
     if topology:
-        self_id = _find_value(info, "routerId", "router_id", "mac")
-        controller_id = _find_value(topology, "controller", "controllerId", "main_router_id", "root")
-        parent_id = _find_value(topology, "parent", "parentId", "parent_id")
-        if self_id is not None and controller_id is not None and str(self_id).lower() == str(controller_id).lower():
+        tree_role = _tree_role(topology, self_ip)
+        if tree_role is RouterRole.MAIN:
+            evidence.append("authenticated topology tree identifies this IP as root")
+            return RouterRole.MAIN, tuple(evidence)
+        if tree_role is RouterRole.NODE:
+            evidence.append("authenticated topology tree identifies this IP as leaf")
+            return RouterRole.NODE, tuple(evidence)
+        self_ids = _router_identifiers(info)
+        own_record = _topology_record(topology, self_ids)
+        if self_ids & _controller_identifiers(topology):
             evidence.append("authenticated topology identifies this router as controller")
             return RouterRole.MAIN, tuple(evidence)
-        if parent_id:
-            evidence.append("authenticated topology reports a parent router")
-            return RouterRole.NODE, tuple(evidence)
+        if own_record is not None:
+            topology_role = _direct_value(own_record, "mesh_role", "meshRole", "role", "node_role")
+            topology_role_text = str(topology_role).strip().casefold()
+            if topology_role_text in {"main", "controller", "master", "root", "cap"}:
+                evidence.append(
+                    f"authenticated topology identifies this router as {topology_role_text}"
+                )
+                return RouterRole.MAIN, tuple(evidence)
+            controller_flag = _direct_value(
+                own_record,
+                "controller",
+                "root",
+                "isController",
+                "is_controller",
+                "isRoot",
+                "is_root",
+            )
+            if _as_bool(controller_flag) is True:
+                evidence.append("authenticated topology explicitly marks this router as root")
+                return RouterRole.MAIN, tuple(evidence)
+            if topology_role_text in {"node", "child", "satellite", "agent", "re"}:
+                evidence.append(
+                    f"authenticated topology identifies this router as {topology_role_text}"
+                )
+                return RouterRole.NODE, tuple(evidence)
+            parent_id = _direct_value(own_record, "parent", "parentId", "parent_id")
+            if parent_id:
+                evidence.append("authenticated topology reports a parent for this router")
+                return RouterRole.NODE, tuple(evidence)
     if child is False:
         # Observed BE3600 and BE5000 firmware both report 0. It does not prove
         # controller status and must not promote a directly-connected node.
@@ -146,13 +315,10 @@ async def probe_init_info(
                 selected_scheme = scheme
             except (httpx.HTTPError, ValueError) as exc:
                 errors.append(f"{url}: {type(exc).__name__}")
-        if working:
-            # Both paths were always tested for this scheme. Avoid duplicate HTTPS calls.
-            break
     if not working:
         return None
     role, evidence = classify_router(merged)
-    return RouterDiscovery(
+    discovery = RouterDiscovery(
         ip=host,
         info=merged,
         working_paths=tuple(dict.fromkeys(working)),
@@ -162,6 +328,15 @@ async def probe_init_info(
         scheme=selected_scheme,
         errors=tuple(errors),
     )
+    logger.info(
+        "router ip=%s scheme=%s paths=%s role=%s probe_errors=%d",
+        host,
+        selected_scheme,
+        ",".join(discovery.working_paths),
+        discovery.role.value,
+        len(errors),
+    )
+    return discovery
 
 
 def candidate_hosts(network: NetworkContext, *, limit: int = 64) -> list[tuple[str, str]]:
@@ -184,6 +359,8 @@ def candidate_hosts(network: NetworkContext, *, limit: int = 64) -> list[tuple[s
             return False
         if address.is_multicast or address.is_unspecified or address.is_loopback or address.is_link_local:
             return False
+        if _same_ip(str(address), network.ipv4):
+            return False
         if subnet and (address not in subnet or address in {subnet.network_address, subnet.broadcast_address}):
             return False
         return address.is_private
@@ -200,11 +377,137 @@ def candidate_hosts(network: NetworkContext, *, limit: int = 64) -> list[tuple[s
             if subnet.version == 4:
                 for offset in (1, 254, 2):
                     address = subnet.network_address + offset
-                    if address in subnet and str(address) != network.ipv4:
+                    if address in subnet and valid_host(str(address)):
                         ordered.setdefault(str(address), "bounded subnet fallback")
         except ValueError:
             pass
     return list(ordered.items())[:limit]
+
+
+def _known_ipv4_subnet(network: NetworkContext) -> ipaddress.IPv4Network | None:
+    if not network.subnet:
+        return None
+    try:
+        subnet = ipaddress.ip_network(network.subnet, strict=False)
+    except ValueError:
+        return None
+    return subnet if isinstance(subnet, ipaddress.IPv4Network) else None
+
+
+def _valid_lan_ipv4(value: Any, network: NetworkContext) -> str | None:
+    """Return a canonical usable private IPv4 inside the observed subnet."""
+    if not isinstance(value, str):
+        return None
+    subnet = _known_ipv4_subnet(network)
+    if subnet is None:
+        return None
+    try:
+        address = ipaddress.ip_address(value.strip())
+    except ValueError:
+        return None
+    if not isinstance(address, ipaddress.IPv4Address):
+        return None
+    if (
+        not address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_unspecified
+        or address not in subnet
+        or address in {subnet.network_address, subnet.broadcast_address}
+        or _same_ip(str(address), network.ipv4)
+    ):
+        return None
+    return str(address)
+
+
+def _normal_mac(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().replace("-", ":").casefold()
+    return normalized if re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", normalized) else None
+
+
+def _explicit_router_record(record: Mapping[str, Any]) -> bool:
+    for key, value in record.items():
+        normalized_key = str(key).casefold()
+        if normalized_key in _ROUTER_KIND_KEYS:
+            normalized_value = str(value).strip().casefold().replace("-", " ")
+            if normalized_value in _ROUTER_KINDS:
+                return True
+        if (
+            normalized_key in {"is_ap", "is_router", "is_mesh_node", "mesh_node"}
+            and _as_bool(value) is True
+        ):
+            return True
+    return False
+
+
+def _iter_candidate_records(value: Any, *, trusted_container: bool = False):
+    if isinstance(value, Mapping):
+        if trusted_container or _explicit_router_record(value):
+            yield value
+        for key, child in value.items():
+            child_trusted = str(key).casefold() in _ROUTER_CONTAINER_KEYS
+            yield from _iter_candidate_records(child, trusted_container=child_trusted)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _iter_candidate_records(child, trusted_container=trusted_container)
+
+
+def _mesh_nodes_from_init_info(value: Any):
+    if not isinstance(value, Mapping):
+        return
+    for key, child in value.items():
+        if str(key).casefold() == "mesh_nodes":
+            yield from _iter_candidate_records(child, trusted_container=True)
+        elif isinstance(child, Mapping):
+            yield from _mesh_nodes_from_init_info(child)
+
+
+def router_candidate_hosts(
+    network: NetworkContext,
+    *,
+    init_info: Any = None,
+    mesh_topology: Any = None,
+    mesh_nodes: Any = None,
+    devices: Any = None,
+    limit: int = 32,
+) -> tuple[str, ...]:
+    """Extract only explicitly identified router/AP records from known payload roles."""
+    records = (
+        *_mesh_nodes_from_init_info(init_info),
+        *_iter_candidate_records(mesh_topology),
+        *_iter_candidate_records(mesh_nodes, trusted_container=True),
+        *_iter_candidate_records(devices),
+    )
+    ips: dict[str, None] = {}
+    macs: set[str] = set()
+    for record in records:
+        direct_ip = _direct_value(record, "ip", "ipv4", "ip_address")
+        if (host := _valid_lan_ipv4(direct_ip, network)) is not None:
+            ips.setdefault(host, None)
+        direct_mac = _direct_value(record, "mac", "macaddress", "mac_address")
+        if (mac := _normal_mac(direct_mac)) is not None:
+            macs.add(mac)
+    for neighbor in network.neighbors:
+        if len(ips) >= limit:
+            break
+        if _normal_mac(neighbor.mac) in macs and (
+            host := _valid_lan_ipv4(neighbor.ip, network)
+        ) is not None:
+            ips.setdefault(host, None)
+    return tuple(ips)[:limit]
+
+
+def topology_candidate_hosts(
+    topology: Any,
+    network: NetworkContext,
+    *,
+    limit: int = 32,
+) -> tuple[str, ...]:
+    """Backward-compatible wrapper for a known Mesh topology payload."""
+    return router_candidate_hosts(network, mesh_topology=topology, limit=limit)
 
 
 async def discover_routers(
@@ -218,13 +521,12 @@ async def discover_routers(
     candidates = candidate_hosts(network)
     known = {ip for ip, _source in candidates}
     for host in manual_hosts:
-        try:
-            ipaddress.ip_address(host)
-        except ValueError:
+        valid_host = _valid_lan_ipv4(host, network)
+        if valid_host is None:
             continue
-        if host not in known:
-            candidates.append((host, "manual fallback"))
-            known.add(host)
+        if valid_host not in known:
+            candidates.append((valid_host, "manual fallback"))
+            known.add(valid_host)
     semaphore = asyncio.Semaphore(concurrency)
     owns_client = client is None
     if client is None:
