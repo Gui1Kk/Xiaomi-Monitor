@@ -355,12 +355,13 @@ def test_is_xiaomi_info_rejects_nonzero_code_and_main_window_queues_actions(qtbo
 
 def test_history_prune_timezone_csv_escape_and_icon_asset(tmp_path) -> None:
     store = HistoryStore(tmp_path / "h.db", retention_hours=24)
-    now_utc = datetime(2026, 12, 14, 12, 0, tzinfo=UTC)
+    # record_snapshot() prunes against the real clock, so keep timestamps relative to it.
+    now_utc = datetime.now(UTC)
     store.record_snapshot(
         RouterSnapshot(ip="192.168.31.1", role=RouterRole.MAIN, online=True, metrics={"dev": "=CMD|'/C calc'!A0"}, errors=("err1",)),
-        observed_at=now_utc - timedelta(hours=27),
+        observed_at=now_utc - timedelta(hours=20),
     )
-    now_utc_minus_4 = datetime(2026, 12, 14, 8, 0, tzinfo=timezone(timedelta(hours=-4)))
+    now_utc_minus_4 = (now_utc + timedelta(hours=5)).astimezone(timezone(timedelta(hours=-4)))
     assert store.prune(now=now_utc_minus_4) == 1
 
     store.record_snapshot(
