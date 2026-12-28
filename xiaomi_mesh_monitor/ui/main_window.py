@@ -298,7 +298,10 @@ class MainWindow(FluentWindow):
 
         self.setWindowTitle("Xiaomi Mesh Monitor")
         self.setMinimumSize(1000, 660)
-        self.resize(1280, 860)
+        # Windows may place a new window partly off the screen, above all with scaling.
+        area = self.screen().availableGeometry()
+        self.resize(min(1280, area.width() - 40), min(860, area.height() - 40))
+        self.move(area.center() - self.rect().center())
         self.setMicaEffectEnabled(True)
         self._build_ui()
         self._preload_persisted_history()

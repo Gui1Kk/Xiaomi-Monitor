@@ -17,7 +17,7 @@ Owner of this round: Claude Code (Opus 5.6). The user authorized commits, pull r
 - Decisions: `DECISIONS.md`. History: `TASK_HISTORY.md`.
 
 ## Evidence (2026-12-28)
-- 124 tests pass; `ruff check .` is clean.
+- 125 tests pass; `ruff check .` is clean.
 - Live read-only run: both routers shown in 2.0 s and complete in 4.1 s (13.7 s before).
   RD15 `192.168.31.1` is MAIN with firmware 1.0.111; RD18 `192.168.31.238` is NODE, wired, 1.0.87.
 - Three internal reviews by separate Claude agents. Every P1 and P2 was fixed. The fixes made after

@@ -1,6 +1,6 @@
 # Matriz de requisitos e evidências
 
-Status desta matriz: linhas R-001, R-007, R-010, R-021, R-023 e R-030 revistas em 2026-12-28 (124 testes,
+Status desta matriz: linhas R-001, R-007, R-010, R-021, R-023 e R-030 revistas em 2026-12-28 (125 testes,
 descoberta real somente leitura e EXE aberto na rede real). As demais são de 2026-12-14, após mesclagem de `fix/thermal-cpu-normalization`,
 aplicação das correções da auditoria AntiGravity (`AG-001`..`AG-024`) e validação com 91 testes +
 `live_smoke` + `build.bat` + EXE. A matriz detalhada completa da auditoria encontra-se em

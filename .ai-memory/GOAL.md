@@ -7,7 +7,7 @@ Current evidence: `CURRENT_STATE.md`.
 ## Gate status (2026-12-28)
 | Gate | Status | Evidence / owner |
 |---|---|---|
-| 1. Functional correctness | Done by Claude Code | 124 tests, ruff clean |
+| 1. Functional correctness | Done by Claude Code | 125 tests, ruff clean |
 | 2. Integration | Done by Claude Code, Codex review pending | full suite, live read-only discovery |
 | 3. Artifact | Done | `build.bat` with tests; EXE opened on the real network |
 | 4. Real QA | Partial | discovery and MAIN/NODE proven live; real login pending (user) |

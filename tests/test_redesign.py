@@ -276,3 +276,11 @@ def test_many_routers_do_not_widen_the_details_page(window) -> None:
     assert window.detail_tabs.sizeHint().width() > 1000
     # The strip scrolls by itself, so the page does not have to.
     assert window.detail_strip.minimumSizeHint().width() < 200
+
+
+def test_window_opens_centered_on_the_screen(window) -> None:
+    area = window.screen().availableGeometry()
+    offset = window.geometry().center() - area.center()
+    assert abs(offset.x()) <= 1 and abs(offset.y()) <= 1
+    assert window.width() <= max(area.width() - 40, window.minimumWidth())
+    assert window.height() <= max(area.height() - 40, window.minimumHeight())
