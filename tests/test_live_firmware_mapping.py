@@ -169,7 +169,7 @@ def test_monitor_service_reconciles_1087_topo_graph_roles_and_mesh_metrics(
         return topos.get(host)
 
     class FakeExternal:
-        async def collect(self, _host: str):
+        async def collect(self, _host: str, **_kwargs):
             return {"available": True, "ping_ms": 1.0, "packet_loss_percent": 0.0, "jitter_ms": 0.0}
 
     monkeypatch.setattr(service_module, "discover_network", lambda: net)
@@ -248,13 +248,14 @@ def test_router_card_renders_formatted_metrics_and_auth_state(qtbot) -> None:
     labels = [lbl.text() for lbl in card_authed.findChildren(QLabel)]
     buttons = [btn.text() for btn in card_authed.findChildren(QPushButton)]
     assert "BE3600 (Gateway)" in labels
-    assert "2h 1m" in labels
-    assert "63.00 %" in labels
-    assert "200.0 KB/s" in labels
+    assert "2 h 1 min" in labels
+    assert "63 %" in labels
+    assert "200 KB/s" in labels
     assert "512 B/s" in labels
     assert "7" in labels
-    assert "AUTH" in labels
-    assert "Re-login" in buttons
+    assert card_authed.login_button.isHidden()
+    assert card_authed.actions_by_name["login"].isEnabled()
+    assert "Detalhes" in buttons
 
     unauthed = RouterSnapshot(
         ip="192.168.31.238",
@@ -269,7 +270,7 @@ def test_router_card_renders_formatted_metrics_and_auth_state(qtbot) -> None:
     qtbot.addWidget(card_unauthed)
     unauthed_labels = [lbl.text() for lbl in card_unauthed.findChildren(QLabel)]
     unauthed_buttons = [btn.text() for btn in card_unauthed.findChildren(QPushButton)]
-    assert "wired" in unauthed_labels
+    assert "Cabo" in unauthed_labels
     assert "0" in unauthed_labels
-    assert "AUTH" not in unauthed_labels
-    assert "Login" in unauthed_buttons
+    assert not card_unauthed.login_button.isHidden()
+    assert "Entrar" in unauthed_buttons

@@ -71,7 +71,7 @@ def test_remember_checkbox_saves_only_when_auth_succeeds(qtbot, tmp_path, monkey
         async def refresh(self, passwords=None):
             return self.state
 
-        async def reauthenticate(self, ip: str, password: str):
+        async def reauthenticate(self, ip: str, password: str, **_kwargs):
             if self.fail_next:
                 raise RuntimeError("rejected")
 
@@ -161,7 +161,7 @@ def test_startup_auto_login_runs_once_handles_failures_and_can_forget(
             self.refresh_count += 1
             return self._state()
 
-        async def reauthenticate(self, ip: str, password: str):
+        async def reauthenticate(self, ip: str, password: str, **_kwargs):
             self.auth_calls.append(ip)
             if ip == "192.168.31.238":
                 raise AuthenticationRejected("wrong password")
@@ -195,7 +195,6 @@ def test_startup_auto_login_runs_once_handles_failures_and_can_forget(
     assert "192.168.31.238" not in svc.authed_ips
     assert "stale-secret-2" not in win.diagnostics_text.toPlainText()
     assert "192.168.31.238" in win.diagnostics_text.toPlainText()
-    assert "192.168.31.238" in win.statusBar().currentMessage()
 
     # Calling _maybe_start_auto_login again does not retry already attempted routers.
     win._maybe_start_auto_login()

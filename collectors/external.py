@@ -63,12 +63,13 @@ class ExternalMetricsCollector:
         self.ping_count = max(1, min(ping_count, 10))
         self.timeout = timeout
 
-    async def _ping(self, host: str) -> dict[str, float | None]:
+    async def _ping(self, host: str, count: int | None = None) -> dict[str, float | None]:
         validated = validate_probe_host(host)
+        ping_count = count or self.ping_count
         if platform.system() == "Windows":
-            command = ["ping", "-n", str(self.ping_count), "-w", str(int(self.timeout * 1000)), validated]
+            command = ["ping", "-n", str(ping_count), "-w", str(int(self.timeout * 1000)), validated]
         else:
-            command = ["ping", "-c", str(self.ping_count), "-W", str(max(1, int(self.timeout))), validated]
+            command = ["ping", "-c", str(ping_count), "-W", str(max(1, int(self.timeout))), validated]
         process: asyncio.subprocess.Process | None = None
         try:
             process = await asyncio.create_subprocess_exec(
@@ -79,7 +80,7 @@ class ExternalMetricsCollector:
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             stdout, _stderr = await asyncio.wait_for(
-                process.communicate(), timeout=self.timeout * self.ping_count + 1.0
+                process.communicate(), timeout=self.timeout * ping_count + 1.0
             )
         except TimeoutError:
             if process is not None and process.returncode is None:
@@ -112,7 +113,8 @@ class ExternalMetricsCollector:
                 }
         return {"http_response_ms": None, "http_status": None, "http_scheme": None}
 
-    async def collect(self, host: str) -> dict[str, Any | None]:
+    async def collect(self, host: str, *, quick: bool = False) -> dict[str, Any | None]:
+        """``quick`` sends two pings instead of a full round, for the first screen."""
         validated = validate_probe_host(host)
-        ping, http = await asyncio.gather(self._ping(validated), self._http(validated))
+        ping, http = await asyncio.gather(self._ping(validated, 2 if quick else None), self._http(validated))
         return {**ping, **http, "available": bool(ping["ping_ms"] is not None or http["http_status"] is not None)}

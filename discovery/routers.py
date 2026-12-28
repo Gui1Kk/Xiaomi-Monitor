@@ -310,26 +310,35 @@ async def probe_init_info(
     errors: list[str] = []
     merged: dict[str, Any] = {}
     selected_scheme = "http"
-    for scheme in ("http", "https"):
-        for path in INIT_INFO_PATHS:
-            url = f"{scheme}://{host}{path}"
-            try:
-                response = await client.get(url, timeout=timeout, follow_redirects=False)
-                if response.status_code != 200:
-                    errors.append(f"{url}: HTTP {response.status_code}")
-                    continue
-                if len(response.content) > 1_048_576:
-                    errors.append(f"{url}: response too large")
-                    continue
-                payload = response.json()
-                if not _is_xiaomi_info(payload):
-                    errors.append(f"{url}: response lacks Xiaomi identity fields")
-                    continue
-                merged.update(dict(payload))
-                working.append(path)
-                selected_scheme = scheme
-            except (httpx.HTTPError, ValueError, RecursionError) as exc:
-                errors.append(f"{url}: {type(exc).__name__}")
+    # Ask every variant at once: a silent host then costs one timeout, not four.
+    targets = [(scheme, path) for scheme in ("http", "https") for path in INIT_INFO_PATHS]
+    responses = await asyncio.gather(
+        *(
+            client.get(f"{scheme}://{host}{path}", timeout=timeout, follow_redirects=False)
+            for scheme, path in targets
+        ),
+        return_exceptions=True,
+    )
+    for (scheme, path), response in zip(targets, responses, strict=True):
+        url = f"{scheme}://{host}{path}"
+        try:
+            if isinstance(response, BaseException):
+                raise response
+            if response.status_code != 200:
+                errors.append(f"{url}: HTTP {response.status_code}")
+                continue
+            if len(response.content) > 1_048_576:
+                errors.append(f"{url}: response too large")
+                continue
+            payload = response.json()
+            if not _is_xiaomi_info(payload):
+                errors.append(f"{url}: response lacks Xiaomi identity fields")
+                continue
+            merged.update(dict(payload))
+            working.append(path)
+            selected_scheme = scheme
+        except (httpx.HTTPError, ValueError, RecursionError) as exc:
+            errors.append(f"{url}: {type(exc).__name__}")
     if not working:
         return None
     role, evidence = classify_router(merged)

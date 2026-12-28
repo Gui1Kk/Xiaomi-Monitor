@@ -6,7 +6,7 @@
 2. **Evidência antes da classificação:** modelo e função vêm de `init_info`/topologia, nunca da ordem de descoberta, hostname ou proximidade física.
 3. **Ausente é `None`:** uma métrica não suportada não vira zero.
 4. **Falha isolada:** endpoints, hosts e coletores têm timeout e retornam erro contextual sem derrubar a aplicação.
-5. **Segredos efêmeros:** senha e `stok` ficam em memória; persistência e export passam por sanitização.
+5. **Segredos efêmeros:** `stok` fica em memória; a senha também, salvo se o usuário marcar "Lembrar senha" (Gerenciador de Credenciais do Windows, presa ao MAC do roteador); persistência e export passam por sanitização.
 6. **Diagnóstico conservador:** temperatura alta isolada não confirma thermal throttling.
 
 ## Fluxo

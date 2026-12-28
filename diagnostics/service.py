@@ -6,7 +6,7 @@ import asyncio
 import csv
 import json
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -72,6 +72,10 @@ def extract_identity(info: Mapping[str, Any]) -> dict[str, str | None]:
     }
 
 
+class RouterIdentityChanged(RuntimeError):
+    """Another device answers at this address; no password may be sent to it."""
+
+
 class MonitorService:
     """Coordinates discovery and collection without any UI dependency.
 
@@ -100,6 +104,7 @@ class MonitorService:
         self._discoveries: dict[str, RouterDiscovery] = {}
         self._clients: dict[str, MiWifiClient] = {}
         self._passwords: dict[str, str] = {}
+        self._session_macs: dict[str, str | None] = {}
         self._reauthentication_locks: dict[str, asyncio.Lock] = {}
         self._collector_last_run: dict[str, dict[str, float]] = {}
         self._collector_errors: dict[str, dict[str, str]] = {}
@@ -108,16 +113,18 @@ class MonitorService:
         self._ssh_errors: dict[str, tuple[str, ...]] = {}
         self._topology_metrics: dict[str, dict[str, Any]] = {}
         self._candidate_failures: dict[str, float] = {}
+        # Called with a partial state as soon as routers are identified.
+        self.on_progress: Callable[[MonitorState], None] | None = None
         self._closing = False
         self._external = ExternalMetricsCollector(timeout=request_timeout)
 
     async def _collect_gateway_metrics(
-        self, network: NetworkContext
+        self, network: NetworkContext, *, quick: bool = False
     ) -> dict[str, Any | None]:
         if not network.gateway:
             return {}
         try:
-            return await self._external.collect(network.gateway)
+            return await self._external.collect(network.gateway, quick=quick)
         except ValueError:
             return {}
 
@@ -226,8 +233,8 @@ class MonitorService:
         network = await asyncio.to_thread(discover_network)
         discoveries, gateway_metrics, internet = await asyncio.gather(
             discover_routers(network, timeout=self.discovery_timeout, manual_hosts=manual_hosts),
-            self._collect_gateway_metrics(network),
-            self._external.collect(self.internet_probe_host),
+            self._collect_gateway_metrics(network, quick=True),
+            self._external.collect(self.internet_probe_host, quick=True),
         )
         network = replace(
             network,
@@ -269,8 +276,24 @@ class MonitorService:
             )
         self._candidate_failures.clear()
         self._topology_metrics.clear()
-        await self._reconcile_router_sessions(discoveries)
+        await self._reconcile_router_sessions(
+            discoveries, {item.ip: item.mac for item in network.neighbors}
+        )
         self._discoveries = {item.ip: item for item in discoveries}
+        if self.on_progress is not None and discoveries:
+            partial = [
+                self._identity_snapshot(
+                    item,
+                    network,
+                    {"mesh_topology": public_topos[item.ip]} if item.ip in public_topos else {},
+                )
+                for item in discoveries
+            ]
+            self.on_progress(
+                MonitorState(
+                    network=network, routers=tuple(self._reconcile_mesh_topology(partial))
+                )
+            )
         snapshots = list(
             await asyncio.gather(
                 *(self._initial_snapshot(item, network) for item in discoveries)
@@ -295,7 +318,9 @@ class MonitorService:
         return self.state
 
     async def _reconcile_router_sessions(
-        self, discoveries: tuple[RouterDiscovery, ...]
+        self,
+        discoveries: tuple[RouterDiscovery, ...],
+        macs: Mapping[str, str | None] | None = None,
     ) -> None:
         current = {item.ip: item for item in discoveries}
         session_ips = set(self._clients) | set(self._passwords) | set(self._collector_last_run)
@@ -315,6 +340,11 @@ class MonitorService:
                 or previous.info != discovered.info
                 or client_base_url != expected_base_url
                 or client_init_info != discovered.info
+                or (
+                    macs is not None
+                    and self._session_macs.get(ip) is not None
+                    and macs.get(ip) != self._session_macs[ip]
+                )
             ):
                 stale_ips.add(ip)
 
@@ -325,6 +355,7 @@ class MonitorService:
         for ip in stale_ips:
             self._clients.pop(ip, None)
             self._passwords.pop(ip, None)
+            self._session_macs.pop(ip, None)
             self._collector_last_run.pop(ip, None)
             self._collector_errors.pop(ip, None)
             self._reauthentication_locks.pop(ip, None)
@@ -338,14 +369,32 @@ class MonitorService:
     ) -> RouterSnapshot:
         ports, external = await asyncio.gather(
             probe_ports(discovery.ip, timeout=max(self.discovery_timeout, 2.5)),
-            self._external.collect(discovery.ip),
+            self._first_metrics(discovery.ip, network),
         )
-        metrics: dict[str, Any | None] = dict(external)
+        return replace(
+            self._identity_snapshot(discovery, network, dict(external)),
+            ports=ports,
+            online=bool(external.get("available")),
+            last_seen=datetime.now(UTC) if external.get("available") else None,
+        )
+
+    async def _first_metrics(self, ip: str, network: NetworkContext) -> dict[str, Any | None]:
+        if ip == network.gateway and network.gateway_metrics:
+            return network.gateway_metrics
+        return await self._external.collect(ip, quick=True)
+
+    def _identity_snapshot(
+        self,
+        discovery: RouterDiscovery,
+        network: NetworkContext,
+        metrics: dict[str, Any | None],
+    ) -> RouterSnapshot:
+        """Everything known from discovery alone; the router just answered, so it is online."""
         mac = next((neighbor.mac for neighbor in network.neighbors if neighbor.ip == discovery.ip), None)
         info = discovery.info
         identity = extract_identity(info)
         client = self._clients.get(discovery.ip)
-        snapshot = RouterSnapshot(
+        return RouterSnapshot(
             ip=discovery.ip,
             mac=mac,
             model=identity["model"],
@@ -356,26 +405,42 @@ class MonitorService:
             role_evidence=discovery.role_evidence,
             discovery_sources=(discovery.source,),
             api_paths=discovery.working_paths,
-            ports=ports,
             metrics=metrics,
             raw_info=info,
             thermal=analyze_thermal(metrics),
-            online=bool(external.get("available")),
+            online=True,
             authenticated=bool(client and client.authenticated),
-            last_seen=datetime.now(UTC) if external.get("available") else None,
+            last_seen=datetime.now(UTC),
             errors=discovery.errors,
         )
-        return snapshot
 
     def _password_provider(self, ip: str):
         def provide() -> str:
             if ip not in self._passwords:
                 raise RuntimeError("password is no longer available in memory")
+            # Runs when a session expired, which also happens if the computer
+            # moved to a network where another device owns this address.
+            self._check_identity(ip, self._session_macs.get(ip) or self._known_mac(ip))
             return self._passwords[ip]
 
         return provide
 
-    async def reauthenticate(self, ip: str, password: str) -> None:
+    def _known_mac(self, ip: str) -> str | None:
+        return next((item.mac for item in self.state.routers if item.ip == ip), None)
+
+    @staticmethod
+    def _check_identity(ip: str, expected_mac: str | None) -> str | None:
+        """Return the MAC now behind ``ip``; raise unless it is the expected one."""
+        found = next((item.mac for item in read_neighbors() if item.ip == ip), None)
+        if expected_mac and found != expected_mac:
+            raise RouterIdentityChanged(
+                f"another device answers at {ip}" if found else f"{ip} is not in the ARP table"
+            )
+        return found
+
+    async def reauthenticate(
+        self, ip: str, password: str, *, expected_mac: str | None = None
+    ) -> None:
         if self._closing:
             raise RuntimeError("service is closing")
         lock = self._reauthentication_locks.setdefault(ip, asyncio.Lock())
@@ -385,6 +450,8 @@ class MonitorService:
             discovery = self._discoveries.get(ip)
             if discovery is None:
                 raise KeyError(f"unknown router: {ip}")
+            expected_mac = expected_mac or self._known_mac(ip)
+            mac = await asyncio.to_thread(self._check_identity, ip, expected_mac)
             client = self._clients.get(ip)
             created_client = client is None
             if client is None:
@@ -402,6 +469,7 @@ class MonitorService:
                     await asyncio.gather(client.close(), return_exceptions=True)
                 raise
             self._passwords[ip] = password
+            self._session_macs[ip] = mac
             if created_client:
                 self._clients[ip] = client
 
@@ -516,6 +584,10 @@ class MonitorService:
                     metrics[name] = None
             self._ssh_observations.pop(previous.ip, None)
             self._ssh_errors.pop(previous.ip, None)
+        # Topology fills are derived again after collection; an API value equal to
+        # the old fill must not be mistaken for one.
+        for name in self._topology_metrics.get(previous.ip, {}):
+            metrics[name] = None
         metrics.update(external)
         discovery = self._discoveries[previous.ip]
         client = self._clients.get(previous.ip)
@@ -527,6 +599,10 @@ class MonitorService:
             # Presence is authoritative. Failed due collectors return their
             # fields as None; collectors that are not due omit their fields.
             metrics.update(api_metrics)
+            # The API may lack what SSH measured moments ago.
+            for name, value in self._ssh_observations.get(previous.ip, (0.0, {}))[1].items():
+                if metrics.get(name) is None:
+                    metrics[name] = value
             self._update_collector_errors(previous.ip, api_metrics, api_errors)
         else:
             # Without a session nothing below refreshes API data, so do not keep
@@ -559,6 +635,7 @@ class MonitorService:
             self_ip=previous.ip,
         )
         online = bool(external.get("available"))
+        self._topology_metrics.pop(previous.ip, None)
         return replace(
             previous,
             role=role,
