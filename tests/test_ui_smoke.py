@@ -45,7 +45,7 @@ class FakeService:
         assert passwords is None
         return self.state
 
-    async def reauthenticate(self, ip: str, password: str):
+    async def reauthenticate(self, ip: str, password: str, **_kwargs):
         assert ip and password
         return self.state
 

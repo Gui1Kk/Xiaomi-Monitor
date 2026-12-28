@@ -110,16 +110,25 @@ _DEFAULT_ROUTE = re.compile(
 )
 
 
+def _is_ipv4(value: str) -> bool:
+    try:
+        ipaddress.IPv4Address(value)
+    except ValueError:
+        return False
+    return True
+
+
 def _dns_servers(ipconfig: str, ipv4: str) -> tuple[str, ...]:
     """DNS servers of the adapter that owns ``ipv4``, in any Windows language."""
     for section in re.split(r"\n(?=\S)", ipconfig):
         if not re.search(rf":\s*{re.escape(ipv4)}(?![0-9.])", section):
             continue
-        # Only server rows have addresses; DNS suffix rows hold names or nothing.
-        match = re.search(
-            r"DNS[^:\n]*:[ \t]*([0-9.]+[ \t]*(?:\n[ \t]+[0-9.]+[ \t]*(?=\n|$))*)", section
-        )
-        return tuple(match.group(1).split()) if match else ()
+        # A row's value may continue on indented lines without a label. Suffix rows
+        # hold names, and IPv6 servers may be mixed in: keep only IPv4 addresses.
+        for match in re.finditer(r"DNS[^:\n]*:([^\n]*(?:\n[ \t]+\S+[ \t]*(?=\n|$))*)", section):
+            servers = tuple(token for token in match.group(1).split() if _is_ipv4(token))
+            if servers:
+                return servers
     return ()
 
 
@@ -178,7 +187,8 @@ def _windows_details(runner: Runner, timeout: float) -> dict[str, Any]:
 def _portable_gateway(runner: Runner, timeout: float) -> str | None:
     if platform.system() == "Windows":
         commands: tuple[list[str], ...] = (["route", "print", "-4"],)
-        pattern = re.compile(r"^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+([0-9.]+)", re.MULTILINE)
+        # Active routes only: persistent ones stay listed while the cable is out.
+        pattern = _DEFAULT_ROUTE
     else:
         commands = (["ip", "route", "show", "default"], ["route", "-n"])
         pattern = re.compile(r"(?:default\s+via|^0\.0\.0\.0\s+)\s*([0-9.]+)", re.MULTILINE)

@@ -674,7 +674,7 @@ class MainWindow(FluentWindow):
             or not self.credentials.available
         ):
             return
-        targets: list[tuple[str, str]] = []
+        targets: list[tuple[str, str, str]] = []
         now = time.monotonic()
         for router in as_mapping(self.state).get("routers") or ():
             data = as_mapping(router)
@@ -684,16 +684,16 @@ class MainWindow(FluentWindow):
             saved = self.credentials.get_password(ip, data.get("mac")) if ip else None
             if saved:
                 self._auto_login_retry_at[ip] = now + 60.0
-                targets.append((ip, saved))
+                targets.append((ip, saved, data["mac"]))
         if not targets:
             return
         self._set_busy(True, "Entrando nos roteadores com a senha salva…")
 
         async def run_auto_login() -> dict[str, str]:
             failures: dict[str, str] = {}
-            for ip, password in targets:
+            for ip, password, mac in targets:
                 try:
-                    await self.service.reauthenticate(ip, password)
+                    await self.service.reauthenticate(ip, password, expected_mac=mac)
                 except Exception as exc:  # noqa: BLE001 - isolate auth failure per router
                     failures[ip] = type(exc).__name__
             return failures
@@ -849,7 +849,7 @@ class MainWindow(FluentWindow):
                 self.credentials.delete_password(ip)
                 text = f"{name} ({ip}) recusou a senha salva, e ela foi apagada. Entre de novo."
             else:
-                text = f"{name} ({ip}) não respondeu à entrada automática. Use o botão Entrar."
+                text = f"{name} ({ip}) não aceitou a entrada automática agora. Use o botão Entrar."
             self._notify("warning", "Entrada automática falhou", text)
 
     def _login_complete(self, ip: str) -> None:
@@ -1261,7 +1261,7 @@ class MainWindow(FluentWindow):
 
     def authenticate(self, ip: str) -> None:
         """Ask right away, even mid-refresh; only the request itself waits its turn."""
-        if self._login_open or not ip:
+        if self._login_open or not ip or ip in self._pending_logins:
             return
         self._login_open = True
         try:

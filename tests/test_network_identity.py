@@ -126,3 +126,15 @@ def test_windows_discovery_picks_the_lan_even_when_a_vpn_has_a_better_metric(
         ("192.168.31.1", "00:00:00:00:00:01")
     ]
     assert context.errors == ()
+
+
+def test_dns_ignores_ipv6_servers_and_persistent_routes_are_not_a_gateway() -> None:
+    mixed = ADAPTERS.replace(": 192.168.31.1\n", ": 2001:4860:4860::8888\n")
+    assert network_module._dns_servers(mixed, "192.168.31.100") == ("1.1.1.1",)
+
+    def runner(args: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        text = "Rotas persistentes:\n  0.0.0.0  0.0.0.0  192.168.50.1  9256\n"
+        return subprocess.CompletedProcess(args, 0, stdout=text, stderr="")
+
+    if network_module.platform.system() == "Windows":
+        assert network_module._portable_gateway(runner, 1.0) is None

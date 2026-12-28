@@ -10,7 +10,7 @@ from collectors.api import parse_bytes, parse_frequency_hz
 from diagnostics import MonitorService
 from discovery.routers import RouterDiscovery, extract_mesh_node_metrics, probe_topo_graph
 from miwifi.auth import AuthenticationError, AuthenticationRejected, MiWifiAuthenticator
-from models import MonitorState, NetworkContext, RouterRole, RouterSnapshot
+from models import MonitorState, Neighbor, NetworkContext, RouterRole, RouterSnapshot
 
 IP = "192.168.31.1"
 NETWORK = NetworkContext(ipv4="192.168.31.100", subnet="192.168.31.0/24")
@@ -114,3 +114,56 @@ async def test_only_an_explicit_refusal_is_a_rejection(status, rejected) -> None
         with pytest.raises(AuthenticationError) as caught:
             await auth.authenticate("test-value", {"key": "k"})
     assert isinstance(caught.value, AuthenticationRejected) is rejected
+
+
+async def test_password_is_not_sent_when_another_device_took_the_address(
+    service, monkeypatch
+) -> None:
+    sent: list[str] = []
+    mac = "00:00:00:00:00:01"
+
+    class Client:
+        authenticated = True
+
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        async def authenticate(self, password: str) -> None:
+            sent.append(password)
+
+        async def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(service_module, "MiWifiClient", Client)
+    monkeypatch.setattr(
+        service_module, "read_neighbors", lambda: (Neighbor(ip=IP, mac=mac),)
+    )
+    await service.reauthenticate(IP, "test-value", expected_mac=mac)
+    assert sent == ["test-value"]
+    assert service._password_provider(IP)() == "test-value"
+
+    mac = "00:00:00:00:00:99"
+    with pytest.raises(service_module.RouterIdentityChanged):
+        await service.reauthenticate(IP, "test-value", expected_mac="00:00:00:00:00:01")
+    with pytest.raises(service_module.RouterIdentityChanged):
+        service._password_provider(IP)()
+    assert sent == ["test-value"]
+
+
+async def test_fresh_ssh_values_survive_an_api_without_them(service, monkeypatch) -> None:
+    class Client:
+        authenticated = True
+
+        async def close(self) -> None:
+            pass
+
+    async def collect_all(*_args, **_kwargs):
+        return {"temperature_c": None, "uptime_s": 5.0}, ()
+
+    monkeypatch.setattr(service_module, "collect_all", collect_all)
+    service._clients[IP] = Client()
+    service._ssh_observations[IP] = (service_module.time.monotonic(), {"temperature_c": 61.0})
+    _set(service, temperature_c=61.0)
+    metrics = (await service.refresh()).routers[0].metrics
+    assert metrics["temperature_c"] == 61.0
+    assert metrics["uptime_s"] == 5.0

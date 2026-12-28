@@ -4,18 +4,19 @@ Aplicação desktop Windows, em Python/PySide6, para descoberta e monitoramento 
 
 ## Estado observado nesta rede
 
-Levantamento feito em 2026-09-18, sem autenticação e sem modificar os roteadores:
+Levantamento de 2026-09-18, conferido de novo em 2026-12-28, sem autenticação e sem modificar os roteadores:
 
 | Equipamento | IP | Revisão | Firmware | Papel comprovado |
 |---|---:|---:|---:|---|
-| Xiaomi BE3600 2.5G | `192.168.31.1` | RD15 | 1.0.87 | Gateway IPv4 efetivo; papel de controller Mesh ainda não confirmado |
-| Xiaomi BE5000 | `192.168.31.238` | RD18 | 1.0.87 | Não é o gateway; papel de node é consistente com a topologia informada, mas ainda não confirmado pela API autenticada |
+| Xiaomi BE3600 2.5G | `192.168.31.1` | RD15 | 1.0.111 | Principal (MAIN), confirmado pela topologia pública do mesh |
+| Xiaomi BE5000 | `192.168.31.238` | RD18 | 1.0.87 | Nó (NODE), confirmado pela topologia pública do mesh; ligação por cabo |
 
-Nos dois aparelhos, `/cgi-bin/luci/api/xqsystem/init_info` respondeu; `/api/xqsystem/init_info` retornou 404. Portas 80/443 estão abertas. Portas 22/23 não responderam dentro do timeout e são exibidas como `FILTERED/UNKNOWN`, não como fechadas. A evidência completa está em [`docs/live-network-report.md`](docs/live-network-report.md).
+Nos dois aparelhos, `/cgi-bin/luci/api/xqsystem/init_info` respondeu; `/api/xqsystem/init_info` retornou 404. Portas 80/443 estão abertas. Portas 22/23 estão fechadas. A evidência completa está em [`docs/live-network-report.md`](docs/live-network-report.md).
 
 ## O que a aplicação faz
 
-- descobre interface, IPv4, prefixo, subnet, gateway, DNS, rotas e vizinhos no Windows;
+- mostra os roteadores assim que são identificados (cerca de 2 s nesta rede) e completa portas e latência depois;
+- descobre interface, IPv4, prefixo, subnet, gateway, DNS, rotas e vizinhos no Windows com `route`, `arp` e `ipconfig`;
 - prioriza gateway e cache de vizinhos, com fallback pequeno — não faz ping sweep indiscriminado;
 - testa HTTP/HTTPS e as duas variantes conhecidas de `init_info`;
 - identifica modelo, revisão e firmware a partir da resposta real;
@@ -24,11 +25,11 @@ Nos dois aparelhos, `/cgi-bin/luci/api/xqsystem/init_info` respondeu; `/api/xqsy
   roteadores e Internet, sem transformar ausência em zero;
 - testa passivamente 22/23/80/443;
 - suporta login MiWiFi SHA1/SHA256 com seleção por `newEncryptMode` e um único fallback;
-- mantém senha e `stok` somente em memória e renova sessão uma vez quando necessário;
+- mantém `stok` somente em memória e renova sessão uma vez quando necessário; a senha só sai da memória se você marcar "Lembrar senha";
 - coleta endpoints independentes: falha em uma API não encerra os demais coletores;
 - reidrata histórico limitado do SQLite no startup e exporta JSON, CSV ou TXT
   sanitizados com contexto de rede, identidade, portas, métricas e histórico;
-- mostra dashboard, diagnóstico, gráficos de 5 min a 24 h e teste térmico A/B passivo;
+- interface em português com mapa do mesh, detalhes por roteador, lista de aparelhos conectados, gráficos de 5 min a 24 h, avisos, teste térmico A/B passivo e diagnóstico;
 - oferece fallback manual restrito a IPv4 privado e teste explícito da allowlist
   read-only;
 - abre o painel correto no navegador e habilita SSH/Telnet somente quando a
@@ -39,7 +40,7 @@ Nos dois aparelhos, `/cgi-bin/luci/api/xqsystem/init_info` respondeu; `/api/xqsy
 
 O programa não reinicia, reconfigura, atualiza, explora ou escreve nos roteadores. Ele não chama `scan_mesh_node`, não faz brute force e não possui um cliente de API genérico. Endpoints capazes de revelar credenciais, como `wifi_detail_all`/`newstatus`, não são consultados por padrão. O catálogo pesquisado está em [`docs/endpoint-catalog.json`](docs/endpoint-catalog.json).
 
-A senha administrativa é solicitada pela interface e mantida apenas em memória. Senha, hash, nonce, cookies e `stok` não são gravados no SQLite, nos exports ou nos logs. Como o firmware local pode usar HTTP ou certificado próprio, autentique apenas em uma LAN confiável.
+A senha administrativa é solicitada pela interface e mantida apenas em memória. Se você marcar "Lembrar senha", ela vai para o Gerenciador de Credenciais do Windows, presa ao endereço MAC do roteador: o mesmo IP em outra rede não a recebe. Uma senha recusada é apagada, e "Esquecer senhas salvas" em Ajustes remove todas. Senha, hash, nonce, cookies e `stok` não são gravados no SQLite, nos exports ou nos logs. Como o firmware local pode usar HTTP ou certificado próprio, autentique apenas em uma LAN confiável.
 
 ## Executar em desenvolvimento
 

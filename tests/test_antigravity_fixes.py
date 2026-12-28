@@ -292,7 +292,7 @@ def test_is_xiaomi_info_rejects_nonzero_code_and_main_window_queues_actions(qtbo
         async def refresh(self, passwords=None):
             return self.state
 
-        async def reauthenticate(self, ip: str, password: str):
+        async def reauthenticate(self, ip: str, password: str, **_kwargs):
             self.auth_calls.append(ip)
 
         def history_rows(self, *, hours=24):

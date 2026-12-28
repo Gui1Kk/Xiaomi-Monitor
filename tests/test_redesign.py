@@ -52,7 +52,7 @@ class Service:
     async def refresh(self, passwords=None):
         return self.state
 
-    async def reauthenticate(self, ip, password):
+    async def reauthenticate(self, ip, password, **_kwargs):
         self.logins.append((ip, password))
 
     def history_rows(self, *, hours=24):
