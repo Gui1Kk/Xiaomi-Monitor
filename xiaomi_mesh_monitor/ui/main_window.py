@@ -916,6 +916,12 @@ class MainWindow(FluentWindow):
         self._set_busy(False, title)
         if message.startswith("AuthenticationRejected"):
             self._notify("error", "Senha recusada", f"{ip} não aceitou a senha. Tente de novo.")
+        elif message.startswith("RouterIdentityChanged"):
+            self._notify(
+                "error",
+                "Senha não enviada",
+                f"Não confirmei que {ip} ainda é o mesmo roteador. Use Procurar de novo e entre.",
+            )
         elif operation != "refresh":
             self._notify("error", title, "A causa técnica está em Diagnóstico.")
         if operation == "startup":

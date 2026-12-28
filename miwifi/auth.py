@@ -27,6 +27,10 @@ class AuthenticationError(RuntimeError):
     pass
 
 
+class AuthenticationUnreachable(AuthenticationError):
+    """The router did not answer the login request; it judged no password."""
+
+
 class AuthenticationRejected(AuthenticationError):
     """The router explicitly refused the password (not a timeout or transport error)."""
 
@@ -224,9 +228,9 @@ class MiWifiAuthenticator:
             # A timeout may happen after the router accepted the request.
             # Do not send an alternate login attempt unless the firmware
             # explicitly rejected the first algorithm.
-            raise AuthenticationError(f"login transport timed out: {type(exc).__name__}") from None
+            raise AuthenticationUnreachable(f"login transport timed out: {type(exc).__name__}") from None
         except httpx.HTTPError as exc:
-            raise AuthenticationError(f"login transport failed: {type(exc).__name__}") from None
+            raise AuthenticationUnreachable(f"login transport failed: {type(exc).__name__}") from None
         if response.status_code == 404:
             raise AuthenticationError("login endpoint missing (HTTP 404)")
         if response.status_code in {401, 403}:

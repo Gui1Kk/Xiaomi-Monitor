@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import httpx
 import pytest
 
@@ -9,6 +11,7 @@ import diagnostics.service as service_module
 from collectors.api import parse_bytes, parse_frequency_hz
 from diagnostics import MonitorService
 from discovery.routers import RouterDiscovery, extract_mesh_node_metrics, probe_topo_graph
+from miwifi import MiWifiClient
 from miwifi.auth import AuthenticationError, AuthenticationRejected, MiWifiAuthenticator
 from models import MonitorState, Neighbor, NetworkContext, RouterRole, RouterSnapshot
 
@@ -167,3 +170,44 @@ async def test_fresh_ssh_values_survive_an_api_without_them(service, monkeypatch
     metrics = (await service.refresh()).routers[0].metrics
     assert metrics["temperature_c"] == 61.0
     assert metrics["uptime_s"] == 5.0
+
+
+async def test_session_renewal_recovers_after_a_moment_without_arp() -> None:
+    attempts: list[str] = []
+
+    def provider() -> str:
+        attempts.append("asked")
+        if len(attempts) == 1:
+            raise service_module.RouterIdentityChanged("not in the ARP table")
+        return "test-value"
+
+    client = MiWifiClient("http://192.168.31.1", {}, password_provider=provider)
+    client._stok = "expired"
+
+    async def authenticate(_password: str) -> None:
+        client._stok = "renewed"
+
+    client.authenticate = authenticate
+    try:
+        with pytest.raises(service_module.RouterIdentityChanged):
+            await client._reauthenticate(expected_stok="expired")
+        task = client._reauthentication_task
+        await client._reauthenticate(
+            expected_stok="expired", observed_task=task, observed_task_done=True
+        )
+        assert client._stok == "renewed"
+    finally:
+        await client.close()
+
+
+async def test_manual_login_checks_the_router_found_by_discovery(service, monkeypatch) -> None:
+    _set(service, ping_ms=1.0)
+    service.state = replace(
+        service.state, routers=(replace(service.state.routers[0], mac="00:00:00:00:00:01"),)
+    )
+    monkeypatch.setattr(
+        service_module, "read_neighbors", lambda: (Neighbor(ip=IP, mac="00:00:00:00:00:99"),)
+    )
+    with pytest.raises(service_module.RouterIdentityChanged):
+        await service.reauthenticate(IP, "test-value")
+    assert IP not in service._passwords

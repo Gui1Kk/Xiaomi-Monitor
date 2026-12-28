@@ -420,17 +420,22 @@ class MonitorService:
                 raise RuntimeError("password is no longer available in memory")
             # Runs when a session expired, which also happens if the computer
             # moved to a network where another device owns this address.
-            self._check_identity(ip, self._session_macs.get(ip))
+            self._check_identity(ip, self._session_macs.get(ip) or self._known_mac(ip))
             return self._passwords[ip]
 
         return provide
+
+    def _known_mac(self, ip: str) -> str | None:
+        return next((item.mac for item in self.state.routers if item.ip == ip), None)
 
     @staticmethod
     def _check_identity(ip: str, expected_mac: str | None) -> str | None:
         """Return the MAC now behind ``ip``; raise unless it is the expected one."""
         found = next((item.mac for item in read_neighbors() if item.ip == ip), None)
         if expected_mac and found != expected_mac:
-            raise RouterIdentityChanged(f"another device answers at {ip}")
+            raise RouterIdentityChanged(
+                f"another device answers at {ip}" if found else f"{ip} is not in the ARP table"
+            )
         return found
 
     async def reauthenticate(
@@ -445,6 +450,7 @@ class MonitorService:
             discovery = self._discoveries.get(ip)
             if discovery is None:
                 raise KeyError(f"unknown router: {ip}")
+            expected_mac = expected_mac or self._known_mac(ip)
             mac = await asyncio.to_thread(self._check_identity, ip, expected_mac)
             client = self._clients.get(ip)
             created_client = client is None

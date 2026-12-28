@@ -11,7 +11,12 @@ from typing import Any
 
 import httpx
 
-from .auth import MiWifiAuthenticator, validate_router_base_url
+from .auth import (
+    AuthenticationError,
+    AuthenticationUnreachable,
+    MiWifiAuthenticator,
+    validate_router_base_url,
+)
 
 logger = logging.getLogger("xiaomi_mesh_monitor.api")
 
@@ -124,7 +129,12 @@ class MiWifiClient:
                 return
             current_task = self._reauthentication_task
             if current_task is not None and not current_task.cancelled():
-                failed = current_task.done() and current_task.exception() is not None
+                # Never repeat a login the router refused: it may lock the account.
+                # Timeouts and local checks are temporary, so a later request retries.
+                error = current_task.exception() if current_task.done() else None
+                failed = isinstance(error, AuthenticationError) and not isinstance(
+                    error, AuthenticationUnreachable
+                )
                 if failed or current_task is not observed_task or not observed_task_done:
                     task = current_task
                 else:

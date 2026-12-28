@@ -390,7 +390,8 @@ class RouterCard(SimpleCardWidget):
         if errors:
             parts.append("1 aviso" if len(errors) == 1 else f"{len(errors)} avisos")
         self.subtitle.setText(" · ".join(str(part) for part in parts if part))
-        self.subtitle.setToolTip("<br>".join(escape(str(error)) for error in errors))
+        lines = "<br>".join(escape(str(error)) for error in errors)
+        self.subtitle.setToolTip(f"<qt>{lines}</qt>" if lines else "")
 
         self.cpu.set(canonical_cpu_load_percent(data))
         self.ram.set(canonical_ram_usage_percent(data))
