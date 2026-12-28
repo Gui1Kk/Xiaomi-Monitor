@@ -80,6 +80,7 @@ class RouterSnapshot:
     raw_info: Mapping[str, Any] = field(default_factory=dict, repr=False)
     thermal: ThermalAssessment = field(default_factory=ThermalAssessment)
     online: bool = False
+    authenticated: bool = False
     last_seen: datetime | None = None
     errors: tuple[str, ...] = ()
 

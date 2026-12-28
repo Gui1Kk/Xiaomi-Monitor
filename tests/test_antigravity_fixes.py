@@ -11,7 +11,6 @@ import httpx
 import pytest
 from PySide6.QtWidgets import QAbstractItemView, QLabel
 
-import xiaomi_mesh_monitor.ui.main_window as main_window_module
 from collectors.external import (
     ExternalMetricsCollector,
     parse_ping_output,
@@ -345,7 +344,7 @@ def test_is_xiaomi_info_rejects_nonzero_code_and_main_window_queues_actions(qtbo
 
     # Queues user click while busy and drains on completion
     win.busy = True
-    monkeypatch.setattr(main_window_module.QInputDialog, "getText", lambda *_a, **_k: ("pw", True))
+    monkeypatch.setattr(win, "_prompt_router_password", lambda _ip: ("pw", False, True))
     win.authenticate("192.168.31.1")
     assert win._queued_action is not None
     win._operation_complete("refresh", win.service.state)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -189,17 +190,26 @@ def _tree_role(topology: Mapping[str, Any], self_ip: str | None) -> RouterRole |
     """Recognize only explicit root-to-leaf membership in topology trees."""
     if self_ip is None:
         return None
+
+    def has_leaf_ip(leafs: list[Any]) -> bool:
+        for leaf in leafs:
+            if not isinstance(leaf, Mapping):
+                continue
+            if _same_ip(_direct_value(leaf, "ip", "ipv4"), self_ip):
+                return True
+            nested_leafs = _direct_value(leaf, "leafs")
+            if isinstance(nested_leafs, list) and has_leaf_ip(nested_leafs):
+                return True
+        return False
+
     for record in _iter_mappings(topology):
         leafs = _direct_value(record, "leafs")
         if not isinstance(leafs, list):
             continue
         if _same_ip(_direct_value(record, "ip", "ipv4"), self_ip):
             return RouterRole.MAIN
-        for leaf in leafs:
-            if isinstance(leaf, Mapping) and _same_ip(
-                _direct_value(leaf, "ip", "ipv4"), self_ip
-            ):
-                return RouterRole.NODE
+        if has_leaf_ip(leafs):
+            return RouterRole.NODE
     return None
 
 
@@ -331,7 +341,7 @@ async def probe_init_info(
         role_evidence=evidence,
         source=source,
         scheme=selected_scheme,
-        errors=tuple(errors),
+        errors=(),
     )
     logger.info(
         "router ip=%s scheme=%s paths=%s role=%s probe_errors=%d",
@@ -342,6 +352,141 @@ async def probe_init_info(
         len(errors),
     )
     return discovery
+
+
+_MAX_TOPOLOGY_DEPTH = 50
+
+
+def _too_deep(value: Any) -> bool:
+    """Reject hostile nesting before the recursive topology walkers see it."""
+    stack = [(value, 1)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > _MAX_TOPOLOGY_DEPTH:
+            return True
+        if isinstance(current, Mapping):
+            stack.extend((child, depth + 1) for child in current.values())
+        elif isinstance(current, list):
+            stack.extend((child, depth + 1) for child in current)
+    return False
+
+
+TOPO_GRAPH_PUBLIC_PATH = "/cgi-bin/luci/api/misystem/topo_graph"
+
+
+async def probe_topo_graph(
+    host: str,
+    scheme: str,
+    *,
+    client: httpx.AsyncClient,
+    timeout: float = 1.2,
+) -> dict[str, Any] | None:
+    """Read-only unauthenticated probe for public Mesh topology metadata."""
+    url = f"{scheme}://{host}{TOPO_GRAPH_PUBLIC_PATH}"
+    try:
+        response = await client.get(url, timeout=timeout, follow_redirects=False)
+        if response.status_code != 200 or len(response.content) > 1_048_576:
+            return None
+        payload = response.json()
+        if not isinstance(payload, Mapping) or payload.get("code") not in (None, 0, "0"):
+            return None
+        if _too_deep(payload):
+            return None
+        for key in ("graph", "topo"):
+            section = payload.get(key)
+            if isinstance(section, Mapping):
+                return dict(section)
+    except (httpx.HTTPError, ValueError, RecursionError):
+        return None
+    return None
+
+
+def _parse_optional_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _parse_link_rate_mbps(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        rate = _parse_optional_float(value)
+        return rate if rate is not None and rate > 0 else None
+    if isinstance(value, str):
+        match = re.fullmatch(r"\s*([0-9]+(?:\.[0-9]+)?)\s*(?:mbps|m)?\s*", value, re.IGNORECASE)
+        if match:
+            rate = _parse_optional_float(match.group(1))
+            return rate if rate is not None and rate > 0 else None
+    return None
+
+
+def _parse_non_negative_int(value: Any) -> int | None:
+    parsed = _parse_optional_float(value)
+    if parsed is None or parsed < 0 or not parsed.is_integer():
+        return None
+    return int(parsed)
+
+
+def extract_mesh_node_metrics(
+    topology: Mapping[str, Any] | None,
+    self_ip: str | None,
+) -> dict[str, Any]:
+    """Extract per-node Mesh link/client metadata from a topology graph."""
+    if not topology or not self_ip:
+        return {}
+    matches = [
+        record
+        for record in _iter_mappings(topology)
+        if _same_ip(_direct_value(record, "ip", "ipv4"), self_ip)
+    ]
+    if not matches:
+        return {}
+    metadata_keys = {"link_type", "linktype", "backhaul", "onlines", "signal", "rssi", "rate", "speed"}
+    record = max(
+        matches,
+        key=lambda item: sum(1 for k in item if str(k).casefold() in metadata_keys),
+    )
+
+    extracted: dict[str, Any] = {}
+    backhaul = _direct_value(
+        record, "link_type", "linkType", "backhaul", "connect_type", "connectType"
+    )
+    if isinstance(backhaul, str) and backhaul.strip():
+        extracted["mesh_backhaul"] = backhaul.strip()
+
+    rssi_raw = _direct_value(record, "mesh_rssi", "rssi")
+    rssi_val = _parse_optional_float(rssi_raw)
+    if rssi_val is None:
+        # Xiaomi topo_graph exposes signal=0..3 bar strength; only negative values are dBm.
+        signal_val = _parse_optional_float(_direct_value(record, "signal"))
+        if signal_val is not None and signal_val < 0:
+            rssi_val = signal_val
+    if rssi_val is not None:
+        extracted["mesh_rssi"] = rssi_val
+
+    rate_raw = _direct_value(
+        record, "mesh_link_rate", "link_rate", "linkRate", "tx_rate", "rate", "speed"
+    )
+    rate_val = _parse_link_rate_mbps(rate_raw)
+    if rate_val is not None:
+        extracted["mesh_link_rate"] = rate_val
+
+    online_clients = _parse_non_negative_int(_direct_value(record, "onlines", "online_clients"))
+    if online_clients is not None:
+        extracted["online_clients"] = online_clients
+
+    locale = _direct_value(record, "locale")
+    if isinstance(locale, str) and locale.strip():
+        extracted["mesh_locale"] = locale.strip()
+
+    return extracted
 
 
 def candidate_hosts(network: NetworkContext, *, limit: int = 64) -> list[tuple[str, str]]:
@@ -522,8 +667,9 @@ async def discover_routers(
     concurrency: int = 16,
     client: httpx.AsyncClient | None = None,
     manual_hosts: tuple[str, ...] = (),
+    only_manual: bool = False,
 ) -> tuple[RouterDiscovery, ...]:
-    candidates = candidate_hosts(network)
+    candidates = [] if only_manual else candidate_hosts(network)
     known = {ip for ip, _source in candidates}
     for host in manual_hosts:
         valid_host = _valid_lan_ipv4(host, network)
