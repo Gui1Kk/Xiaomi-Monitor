@@ -1,129 +1,64 @@
 from __future__ import annotations
 
-import math
-from dataclasses import asdict, is_dataclass
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QFormLayout, QGridLayout, QVBoxLayout, QWidget
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import (
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 from qfluentwidgets import (
+    Action,
     BodyLabel,
     CaptionLabel,
-    ElevatedCardWidget,
+    CheckBox,
+    DropDownPushButton,
+    IconWidget,
     InfoBadge,
+    MessageBoxBase,
+    PasswordLineEdit,
     PrimaryPushButton,
+    ProgressBar,
     PushButton,
+    RoundMenu,
+    SimpleCardWidget,
     StrongBodyLabel,
     SubtitleLabel,
+    Theme,
 )
+from qfluentwidgets import FluentIcon as FIF
 
-from collectors.api import normalize_cpu_load_percent, normalize_percentage
-
-
-def as_mapping(value: Any) -> dict[str, Any]:
-    if value is None:
-        return {}
-    if isinstance(value, dict):
-        return value
-    if is_dataclass(value):
-        return asdict(value)
-    if hasattr(value, "model_dump"):
-        return value.model_dump()
-    if hasattr(value, "__dict__"):
-        return {k: v for k, v in vars(value).items() if not k.startswith("_")}
-    return {}
-
-
-def nested(data: dict[str, Any], *paths: str) -> Any:
-    for path in paths:
-        current: Any = data
-        for part in path.split("."):
-            if not isinstance(current, dict) or part not in current:
-                current = None
-                break
-            current = current[part]
-        if current is not None:
-            return current
-    return None
+from xiaomi_mesh_monitor.ui.formatting import (
+    CARD_FIELDS,
+    CPU,
+    MISSING,
+    RAM,
+    ROLE_TEXT,
+    as_mapping,
+    backhaul_text,
+    canonical_cpu_load_percent,
+    canonical_ram_usage_percent,
+    measure,
+    nested,
+    port_state,
+    router_ip,
+    router_name,
+    router_role,
+)
+from xiaomi_mesh_monitor.ui.theme import ACCENT_COLOR, ERROR_COLOR, OK_COLOR, WARNING_COLOR
 
 
-def display(value: Any, suffix: str = "") -> str:
-    value = getattr(value, "value", value)
-    if value is None or value == "":
-        return "N/A"
-    if isinstance(value, bool):
-        return "Yes" if value else "No"
-    if isinstance(value, float):
-        value = f"{value:.2f}"
-    return f"{value}{suffix}"
-
-
-def _format_frequency(value: Any) -> str:
-    if value is None or value == "" or isinstance(value, bool):
-        return "N/A"
-    if isinstance(value, (int, float)):
-        if value >= 1_000_000:
-            return f"{value / 1_000_000:.0f} MHz"
-        if value >= 1_000:
-            return f"{value / 1_000:.0f} MHz"
-        return f"{value:.0f} Hz" if isinstance(value, float) else f"{value} Hz"
-    return str(value)
-
-
-def _format_uptime(value: Any) -> str:
-    if value is None or value == "" or isinstance(value, bool):
-        return "N/A"
-    try:
-        seconds = float(value)
-    except (TypeError, ValueError):
-        return str(value)
-    if not math.isfinite(seconds) or seconds < 0:
-        return "N/A"
-    total = int(seconds)
-    days, rem = divmod(total, 86400)
-    hours, rem = divmod(rem, 3600)
-    minutes, secs = divmod(rem, 60)
-    if days:
-        return f"{days}d {hours}h {minutes}m"
-    if hours:
-        return f"{hours}h {minutes}m"
-    if minutes:
-        return f"{minutes}m {secs}s"
-    return f"{secs}s"
-
-
-def _format_rate_bps(value: Any) -> str:
-    if value is None or value == "" or isinstance(value, bool):
-        return "N/A"
-    try:
-        rate = float(value)
-    except (TypeError, ValueError):
-        return str(value)
-    if not math.isfinite(rate) or rate < 0:
-        return "N/A"
-    if rate >= 1024 * 1024:
-        return f"{rate / (1024 * 1024):.2f} MB/s"
-    if rate >= 1024:
-        return f"{rate / 1024:.1f} KB/s"
-    return f"{rate:.0f} B/s"
-
-
-def canonical_cpu_load_percent(data: dict[str, Any]) -> float | None:
-    explicit_percent = nested(data, "metrics.cpu_load_percent")
-    if explicit_percent is not None:
-        return normalize_cpu_load_percent(explicit_percent, unit="percent")
-    return normalize_cpu_load_percent(nested(data, "metrics.cpu_load"))
-
-
-def canonical_ram_usage_percent(data: dict[str, Any]) -> float | None:
-    return normalize_percentage(
-        nested(
-            data,
-            "metrics.memory_usage_percent",
-            "metrics.ram_usage",
-            "metrics.ram_usage_percent",
-        )
-    )
+def clear_layout(layout: Any) -> None:
+    while layout.count():
+        item = layout.takeAt(0)
+        if item.widget():
+            item.widget().hide()
+            item.widget().deleteLater()
 
 
 class StatusLine(CaptionLabel):
@@ -136,138 +71,385 @@ class StatusLine(CaptionLabel):
         return self.text()
 
 
-class RouterCard(ElevatedCardWidget):
+class KpiTile(SimpleCardWidget):
+    """Icon, caption, one large value and one line of context."""
+
+    def __init__(self, icon: FIF, title: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        layout = QGridLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setHorizontalSpacing(12)
+        layout.setVerticalSpacing(2)
+        glyph = IconWidget(icon)
+        glyph.setFixedSize(20, 20)
+        layout.addWidget(glyph, 0, 0, Qt.AlignmentFlag.AlignTop)
+        layout.addWidget(CaptionLabel(title), 0, 1)
+        self.value = SubtitleLabel(MISSING)
+        layout.addWidget(self.value, 1, 1)
+        self.hint = CaptionLabel("")
+        self.hint.setTextColor(QColor("#606060"), QColor("#a8a8a8"))
+        layout.addWidget(self.hint, 2, 1)
+        layout.setColumnStretch(1, 1)
+
+    def set(self, value: str, hint: str = "") -> None:
+        self.value.setText(value)
+        self.hint.setText(hint)
+
+
+class MeshMap(QWidget):
+    """Internet, main router and mesh nodes drawn as a clickable link diagram."""
+
+    router_selected = Signal(str)
+
+    _BOX = QSize(220, 64)
+    _ROW = 84
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._routers: list[dict[str, Any]] = []
+        self._internet: bool | None = None
+        self._boxes: list[tuple[QRectF, str]] = []
+        self.setMouseTracking(True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(3 * self._BOX.width() + 120)
+        self.setFixedHeight(self._ROW + 16)
+
+    def set_state(self, internet: bool | None, routers: list[Any], gateway: str = "") -> None:
+        items = [as_mapping(router) for router in routers]
+        root = next((r for r in items if router_role(r) == "MAIN"), None) or next(
+            (r for r in items if gateway and router_ip(r) == gateway), None
+        )
+        self._internet = internet
+        self._routers = ([root] if root else []) + [r for r in items if r is not root]
+        self._has_root = root is not None
+        rows = max(1, len(self._routers) - int(self._has_root))
+        self.setFixedHeight(rows * self._ROW + 16)
+        self.setAccessibleName("Mapa da rede mesh")
+        self.setAccessibleDescription(
+            "; ".join(
+                f"{router_name(r)}, {ROLE_TEXT[router_role(r)]}, "
+                f"{'no ar' if r.get('online') else 'fora do ar'}"
+                for r in self._routers
+            )
+        )
+        self.update()
+
+    def _place(self, column: int, center_y: float) -> QRectF:
+        width, height = self._BOX.width(), self._BOX.height()
+        free = max(0, self.width() - 2 - 3 * width)
+        return QRectF(1 + column * (width + free / 2), center_y - height / 2, width, height)
+
+    def _draw_box(
+        self, painter: QPainter, rect: QRectF, icon: FIF, title: str, subtitle: str, color: str
+    ) -> None:
+        path = QPainterPath()
+        path.addRoundedRect(rect, 8, 8)
+        painter.fillPath(path, QColor(255, 255, 255, 14))
+        painter.setPen(QPen(QColor(255, 255, 255, 34), 1))
+        painter.drawPath(path)
+        icon.render(painter, QRectF(rect.left() + 14, rect.center().y() - 11, 22, 22), Theme.DARK)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QPointF(rect.right() - 16, rect.top() + 16), 4, 4)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        text = rect.adjusted(48, 10, -28, -10)
+        font = QFont(self.font())
+        font.setPixelSize(14)
+        font.setWeight(QFont.Weight.DemiBold)
+        for content, shade, flag in (
+            (title, "#ffffff", Qt.AlignmentFlag.AlignTop),
+            (subtitle, "#b4b4b4", Qt.AlignmentFlag.AlignBottom),
+        ):
+            painter.setFont(font)
+            painter.setPen(QColor(shade))
+            elided = QFontMetrics(font).elidedText(
+                content, Qt.TextElideMode.ElideRight, int(text.width())
+            )
+            painter.drawText(text, flag | Qt.AlignmentFlag.AlignLeft, elided)
+            font.setPixelSize(12)
+            font.setWeight(QFont.Weight.Normal)
+
+    def _draw_link(
+        self, painter: QPainter, start: QRectF, end: QRectF, label: str, color: str, solid: bool
+    ) -> None:
+        a = QPointF(start.right(), start.center().y())
+        b = QPointF(end.left(), end.center().y())
+        middle = (a.x() + b.x()) / 2
+        path = QPainterPath(a)
+        path.cubicTo(QPointF(middle, a.y()), QPointF(middle, b.y()), b)
+        style = Qt.PenStyle.SolidLine if solid else Qt.PenStyle.DashLine
+        painter.setPen(QPen(QColor(color), 2, style))
+        painter.drawPath(path)
+        if label:
+            font = QFont(self.font())
+            font.setPixelSize(12)
+            painter.setFont(font)
+            painter.setPen(QColor("#c8c8c8"))
+            area = QRectF(a.x() + 6, b.y() - 22, max(0.0, b.x() - a.x() - 12), 18)
+            text = QFontMetrics(font).elidedText(
+                label, Qt.TextElideMode.ElideRight, int(area.width())
+            )
+            painter.drawText(
+                area, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, text
+            )
+
+    def paintEvent(self, _event: Any) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        middle = self.height() / 2
+        state = {True: ("Conectada", OK_COLOR), False: ("Sem conexão", ERROR_COLOR)}.get(
+            self._internet, ("Verificando", WARNING_COLOR)
+        )
+        internet = self._place(0, middle)
+        self._boxes = []
+        if not self._routers:
+            self._draw_box(painter, internet, FIF.GLOBE, "Internet", *state)
+            return
+        others = self._routers[1:] if self._has_root else self._routers
+        root_box = internet
+        if self._has_root:
+            root = self._routers[0]
+            root_box = self._place(1, middle)
+            self._draw_link(painter, internet, root_box, "", state[1], self._internet is True)
+            self._draw_router(painter, root_box, root, FIF.HOME)
+        self._draw_box(painter, internet, FIF.GLOBE, "Internet", *state)
+        for index, router in enumerate(others):
+            top = middle - (len(others) - 1) * self._ROW / 2
+            box = self._place(2, top + index * self._ROW)
+            known = router_role(router) == "NODE"
+            signal = measure(nested(router, "metrics.mesh_rssi", "metrics.rssi"), "dBm", 0)
+            parts = [part for part in (backhaul_text(router), signal) if part]
+            label = " · ".join(parts) if known else "Ligação não confirmada"
+            color = OK_COLOR if router.get("online") else ERROR_COLOR
+            self._draw_link(painter, root_box, box, label, color, known)
+            self._draw_router(painter, box, router, FIF.WIFI)
+
+    def _draw_router(
+        self, painter: QPainter, box: QRectF, router: dict[str, Any], icon: FIF
+    ) -> None:
+        ip = router_ip(router)
+        self._boxes.append((box, ip))
+        color = OK_COLOR if router.get("online") else ERROR_COLOR
+        subtitle = f"{ROLE_TEXT[router_role(router)]} · {ip}"
+        self._draw_box(painter, box, icon, router_name(router), subtitle, color)
+
+    def _hit(self, position: QPointF) -> str:
+        return next((ip for box, ip in self._boxes if box.contains(position)), "")
+
+    def mouseMoveEvent(self, event: Any) -> None:
+        over = bool(self._hit(event.position()))
+        self.setCursor(
+            Qt.CursorShape.PointingHandCursor if over else Qt.CursorShape.ArrowCursor
+        )
+
+    def mouseReleaseEvent(self, event: Any) -> None:
+        ip = self._hit(event.position())
+        if ip and event.button() == Qt.MouseButton.LeftButton:
+            self.router_selected.emit(ip)
+
+
+class UsageBar(QWidget):
+    def __init__(self, title: str) -> None:
+        super().__init__()
+        layout = QGridLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setVerticalSpacing(4)
+        layout.addWidget(CaptionLabel(title), 0, 0)
+        self.value = StrongBodyLabel(MISSING)
+        layout.addWidget(self.value, 0, 1, Qt.AlignmentFlag.AlignRight)
+        self.bar = ProgressBar(useAni=False)
+        layout.addWidget(self.bar, 1, 0, 1, 2)
+
+    def set(self, percent: float | None) -> None:
+        self.setVisible(percent is not None)
+        if percent is None:
+            return
+        self.value.setText(measure(percent, "%") or MISSING)
+        self.bar.setValue(round(percent))
+        color = ERROR_COLOR if percent >= 90 else WARNING_COLOR if percent >= 75 else ACCENT_COLOR
+        self.bar.setCustomBarColor(QColor(color), QColor(color))
+
+
+class RouterCard(SimpleCardWidget):
+    """One router. ``update_router`` refreshes in place so menus and focus survive."""
+
     open_web = Signal(str)
     open_ssh = Signal(str)
     collect_ssh = Signal(str)
     open_telnet = Signal(str)
     raw_api = Signal(str)
     authenticate = Signal(str)
-
-    _fields = (
-        ("IP", ("ip", "identity.ip"), ""),
-        ("MAC", ("mac", "identity.mac"), ""),
-        ("Model", ("model", "identity.model", "identity.hardware"), ""),
-        ("Hardware", ("hardware", "identity.hardware"), ""),
-        ("Firmware", ("firmware", "identity.firmware", "identity.romversion"), ""),
-        ("Temperature", ("metrics.temperature", "metrics.temperature_c"), " °C"),
-        ("CPU Load", ("metrics.cpu_load_percent", "metrics.cpu_load"), " %"),
-        (
-            "CPU Frequency (reported)",
-            ("metrics.cpu_frequency_hz", "metrics.cpu_frequency", "metrics.cpu_frequency_mhz"),
-            "",
-        ),
-        (
-            "RAM",
-            ("metrics.memory_usage_percent", "metrics.ram_usage", "metrics.ram_usage_percent"),
-            " %",
-        ),
-        ("Uptime", ("metrics.uptime_s", "metrics.uptime", "metrics.uptime_seconds"), " s"),
-        ("WAN ↓", ("metrics.wan_rx_bps",), " B/s"),
-        ("WAN ↑", ("metrics.wan_tx_bps",), " B/s"),
-        ("Mesh Backhaul", ("metrics.mesh_backhaul",), ""),
-        ("RSSI", ("metrics.rssi", "metrics.mesh_rssi"), " dBm"),
-        ("Link Rate", ("metrics.mesh_link_rate", "metrics.link_rate"), " Mbps"),
-        ("Online Clients", ("metrics.online_clients",), ""),
-        ("Ping", ("metrics.ping", "metrics.ping_ms"), " ms"),
-        ("Packet Loss", ("metrics.packet_loss", "metrics.packet_loss_percent"), " %"),
-        ("Thermal Status", ("thermal.status", "thermal_status"), ""),
-    )
+    details = Signal(str)
 
     def __init__(self, router: Any, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.data = as_mapping(router)
-        ip = str(nested(self.data, "ip", "identity.ip") or "")
-        role = nested(self.data, "role", "identity.role") or "UNKNOWN"
-        model = nested(self.data, "model", "identity.model", "identity.hardware") or "Xiaomi Router"
-        display_name = nested(self.data, "display_name", "identity.display_name")
-        role_text = str(getattr(role, "value", role))
-        online = self.data.get("online")
-        authenticated = bool(self.data.get("authenticated"))
-        errors = tuple(self.data.get("errors") or ())
-        last_seen = self.data.get("last_seen")
         self.setMinimumWidth(380)
-        self.setMaximumWidth(460)
-
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 18, 20, 18)
-        root.setSpacing(12)
-        header = QGridLayout()
-        title = SubtitleLabel(str(display_name or model))
-        title.setTextFormat(Qt.TextFormat.PlainText)
-        header.addWidget(title, 0, 0)
-        badge = InfoBadge.success(role_text) if role_text == "MAIN" else InfoBadge.info(role_text)
-        header.addWidget(badge, 0, 1)
-        state_badge = (
-            InfoBadge.success("ONLINE")
-            if online is True
-            else InfoBadge.error("OFFLINE")
-            if online is False
-            else InfoBadge.info("UNKNOWN")
-        )
-        header.addWidget(state_badge, 0, 2)
-        if authenticated:
-            header.addWidget(InfoBadge.success("AUTH"), 0, 3)
-        subtitle = ip or "N/A"
-        if errors:
-            subtitle = f"{subtitle} • {len(errors)} error(s)"
-        elif last_seen is not None:
-            subtitle = f"{subtitle} • seen"
-        header.addWidget(CaptionLabel(subtitle), 1, 0, 1, 4 if authenticated else 3)
-        header.setColumnStretch(0, 1)
+        root.setSpacing(14)
+
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        self.title = SubtitleLabel()
+        header.addWidget(self.title)
+        header.addStretch()
+        self.role_badge = InfoBadge.info("")
+        self.state_badge = InfoBadge.success("")
+        header.addWidget(self.role_badge)
+        header.addWidget(self.state_badge)
         root.addLayout(header)
+        self.subtitle = CaptionLabel()
+        self.subtitle.setTextColor(QColor("#606060"), QColor("#a8a8a8"))
+        root.addWidget(self.subtitle)
 
-        form = QFormLayout()
-        form.setHorizontalSpacing(24)
-        form.setVerticalSpacing(6)
-        for label, paths, suffix in self._fields:
-            if label == "CPU Load":
-                text = display(canonical_cpu_load_percent(self.data), suffix)
-            elif label == "RAM":
-                text = display(canonical_ram_usage_percent(self.data), suffix)
-            elif label == "CPU Frequency (reported)":
-                text = _format_frequency(nested(self.data, *paths))
-            elif label == "Uptime":
-                text = _format_uptime(nested(self.data, *paths))
-            elif label in {"WAN ↓", "WAN ↑"}:
-                text = _format_rate_bps(nested(self.data, *paths))
-            else:
-                text = display(nested(self.data, *paths), suffix)
-            form.addRow(BodyLabel(label), StrongBodyLabel(text))
-        root.addLayout(form)
+        self.cpu = UsageBar(CPU[0])
+        self.ram = UsageBar(RAM[0])
+        bars = QHBoxLayout()
+        bars.setSpacing(20)
+        bars.addWidget(self.cpu)
+        bars.addWidget(self.ram)
+        root.addLayout(bars)
 
-        buttons = QGridLayout()
-        buttons.setSpacing(8)
-        web_available = bool(ip) and (self._port_open(80) or self._port_open(443))
-        login_label = "Re-login" if authenticated else "Login"
-        for index, (text, signal) in enumerate(
-            (
-                (login_label, self.authenticate),
-                ("Open web UI", self.open_web),
-                ("Raw API", self.raw_api),
-                ("SSH", self.open_ssh),
-                ("SSH collect", self.collect_ssh),
-                ("Telnet", self.open_telnet),
-            )
-        ):
-            button = (
-                PushButton(text)
-                if authenticated and index == 0
-                else (PrimaryPushButton(text) if index == 0 else PushButton(text))
-            )
-            button.clicked.connect(lambda _checked=False, s=signal, host=ip: s.emit(host))
-            if text == "Open web UI":
-                button.setEnabled(web_available)
-            elif text in {"SSH", "SSH collect"}:
-                button.setEnabled(bool(ip) and self._port_open(22))
-            elif text == "Telnet":
-                button.setEnabled(bool(ip) and self._port_open(23))
-            buttons.addWidget(button, index // 3, index % 3)
-        root.addLayout(buttons)
+        self.metrics = QGridLayout()
+        self.metrics.setHorizontalSpacing(20)
+        self.metrics.setVerticalSpacing(12)
+        for column in range(3):
+            self.metrics.setColumnStretch(column, 1)
+        root.addLayout(self.metrics)
+        self._metric_labels: dict[str, StrongBodyLabel] = {}
+
+        self.login_hint = BodyLabel(
+            "Entre com a senha do roteador para ver processador, memória, tráfego e aparelhos."
+        )
+        self.login_hint.setWordWrap(True)
+        root.addWidget(self.login_hint)
         root.addStretch()
 
-    def _port_open(self, port: int) -> bool:
-        ports = as_mapping(nested(self.data, "ports"))
-        value = ports.get(port, ports.get(str(port)))
-        value = getattr(value, "value", value)
-        return str(value).upper() == "OPEN"
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.login_button = PrimaryPushButton(FIF.PEOPLE, "Entrar")
+        self.login_button.clicked.connect(lambda: self.authenticate.emit(self.ip))
+        actions.addWidget(self.login_button)
+        details = PushButton(FIF.INFO, "Detalhes")
+        details.clicked.connect(lambda: self.details.emit(self.ip))
+        actions.addWidget(details)
+        actions.addStretch()
+        more = DropDownPushButton("Mais opções")
+        menu = RoundMenu(parent=self)
+        self.actions_by_name: dict[str, Action] = {}
+        for name, icon, text, signal in (
+            ("web", FIF.GLOBE, "Abrir página do roteador", self.open_web),
+            ("login", FIF.SYNC, "Entrar com outra senha", self.authenticate),
+            ("raw", FIF.CODE, "Ver dados brutos", self.raw_api),
+            ("ssh", FIF.COMMAND_PROMPT, "Abrir SSH no terminal", self.open_ssh),
+            ("collect", FIF.DOWNLOAD, "Ler dados por SSH", self.collect_ssh),
+            ("telnet", FIF.COMMAND_PROMPT, "Abrir Telnet no terminal", self.open_telnet),
+        ):
+            action = Action(icon, text)
+            action.triggered.connect(lambda _checked=False, s=signal: s.emit(self.ip))
+            menu.addAction(action)
+            self.actions_by_name[name] = action
+        more.setMenu(menu)
+        actions.addWidget(more)
+        root.addLayout(actions)
+        self.update_router(router)
+
+    def update_router(self, router: Any) -> None:
+        data = as_mapping(router)
+        self.data = data
+        self.ip = router_ip(data)
+        authenticated = bool(data.get("authenticated"))
+        role = router_role(data)
+        self.title.setText(router_name(data))
+        self.role_badge.setText(ROLE_TEXT[role])
+        self.role_badge.setVisible(role != "UNKNOWN")
+        online = data.get("online") is True
+        self.state_badge.setText("No ar" if online else "Fora do ar")
+        state_color = QColor(OK_COLOR if online else ERROR_COLOR)
+        self.state_badge.setCustomBackgroundColor(state_color, state_color)
+        firmware = nested(data, "firmware", "identity.firmware")
+        parts = [
+            self.ip or MISSING,
+            nested(data, "hardware", "identity.hardware", "model", "identity.model"),
+            f"firmware {firmware}" if firmware else None,
+        ]
+        errors = tuple(data.get("errors") or ())
+        if errors:
+            parts.append("1 aviso" if len(errors) == 1 else f"{len(errors)} avisos")
+        self.subtitle.setText(" · ".join(str(part) for part in parts if part))
+        self.subtitle.setToolTip("\n".join(str(error) for error in errors))
+
+        self.cpu.set(canonical_cpu_load_percent(data))
+        self.ram.set(canonical_ram_usage_percent(data))
+        values = {
+            label: text.strip()
+            for label, reader, _login in CARD_FIELDS
+            if (text := reader(data)) is not None
+        }
+        if tuple(values) != tuple(self._metric_labels):
+            clear_layout(self.metrics)
+            self._metric_labels = {}
+            for index, label in enumerate(values):
+                cell = QWidget()
+                box = QVBoxLayout(cell)
+                box.setContentsMargins(0, 0, 0, 0)
+                box.setSpacing(2)
+                box.addWidget(CaptionLabel(label))
+                self._metric_labels[label] = StrongBodyLabel()
+                box.addWidget(self._metric_labels[label])
+                self.metrics.addWidget(cell, index // 3, index % 3)
+        for label, text in values.items():
+            self._metric_labels[label].setText(text)
+
+        self.login_hint.setVisible(not authenticated)
+        self.login_button.setVisible(not authenticated)
+        web = "OPEN" in {port_state(data, 80), port_state(data, 443)}
+        for name, visible in (
+            ("web", web),
+            ("login", authenticated),
+            ("ssh", port_state(data, 22) == "OPEN"),
+            ("collect", port_state(data, 22) == "OPEN"),
+            ("telnet", port_state(data, 23) == "OPEN"),
+        ):
+            self.actions_by_name[name].setEnabled(visible)
+
+
+class LoginDialog(MessageBoxBase):
+    """Asks for the admin password; the caller decides what happens to it."""
+
+    def __init__(
+        self, name: str, ip: str, *, can_remember: bool, remember: bool, parent: QWidget
+    ) -> None:
+        super().__init__(parent)
+        self.viewLayout.addWidget(SubtitleLabel(f"Entrar em {name}"))
+        intro = BodyLabel(f"Use a senha de administrador do roteador {ip}, a mesma da página dele.")
+        intro.setWordWrap(True)
+        self.viewLayout.addWidget(intro)
+        self.password = PasswordLineEdit()
+        self.password.setPlaceholderText("Senha do roteador")
+        self.password.setAccessibleName("Senha do roteador")
+        self.viewLayout.addWidget(self.password)
+        self.remember = CheckBox("Lembrar senha e entrar sozinho ao abrir o programa")
+        self.remember.setEnabled(can_remember)
+        self.remember.setChecked(can_remember and remember)
+        self.viewLayout.addWidget(self.remember)
+        note = CaptionLabel(
+            "Se marcar, a senha fica no Gerenciador de Credenciais do Windows. "
+            "Sem marcar, ela só existe enquanto o programa estiver aberto."
+        )
+        note.setWordWrap(True)
+        self.viewLayout.addWidget(note)
+        self.yesButton.setText("Entrar")
+        self.cancelButton.setText("Cancelar")
+        self.yesButton.setEnabled(False)
+        self.password.textChanged.connect(lambda text: self.yesButton.setEnabled(bool(text)))
+        self.password.returnPressed.connect(self.yesButton.click)
+        self.widget.setMinimumWidth(440)
+        self.password.setFocus()
+
+
+class Separator(QFrame):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedHeight(1)
+        self.setStyleSheet("background: rgba(255, 255, 255, 20); border: none;")
