@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, is_dataclass
 from typing import Any
 
@@ -16,7 +17,7 @@ from qfluentwidgets import (
     SubtitleLabel,
 )
 
-from collectors.api import normalize_cpu_load_percent
+from collectors.api import normalize_cpu_load_percent, normalize_percentage
 
 
 def as_mapping(value: Any) -> dict[str, Any]:
@@ -69,11 +70,60 @@ def _format_frequency(value: Any) -> str:
     return str(value)
 
 
+def _format_uptime(value: Any) -> str:
+    if value is None or value == "" or isinstance(value, bool):
+        return "N/A"
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if not math.isfinite(seconds) or seconds < 0:
+        return "N/A"
+    total = int(seconds)
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    if days:
+        return f"{days}d {hours}h {minutes}m"
+    if hours:
+        return f"{hours}h {minutes}m"
+    if minutes:
+        return f"{minutes}m {secs}s"
+    return f"{secs}s"
+
+
+def _format_rate_bps(value: Any) -> str:
+    if value is None or value == "" or isinstance(value, bool):
+        return "N/A"
+    try:
+        rate = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if not math.isfinite(rate) or rate < 0:
+        return "N/A"
+    if rate >= 1024 * 1024:
+        return f"{rate / (1024 * 1024):.2f} MB/s"
+    if rate >= 1024:
+        return f"{rate / 1024:.1f} KB/s"
+    return f"{rate:.0f} B/s"
+
+
 def canonical_cpu_load_percent(data: dict[str, Any]) -> float | None:
     explicit_percent = nested(data, "metrics.cpu_load_percent")
     if explicit_percent is not None:
         return normalize_cpu_load_percent(explicit_percent, unit="percent")
     return normalize_cpu_load_percent(nested(data, "metrics.cpu_load"))
+
+
+def canonical_ram_usage_percent(data: dict[str, Any]) -> float | None:
+    return normalize_percentage(
+        nested(
+            data,
+            "metrics.memory_usage_percent",
+            "metrics.ram_usage",
+            "metrics.ram_usage_percent",
+        )
+    )
 
 
 class StatusLine(CaptionLabel):
@@ -118,6 +168,7 @@ class RouterCard(ElevatedCardWidget):
         ("Mesh Backhaul", ("metrics.mesh_backhaul",), ""),
         ("RSSI", ("metrics.rssi", "metrics.mesh_rssi"), " dBm"),
         ("Link Rate", ("metrics.mesh_link_rate", "metrics.link_rate"), " Mbps"),
+        ("Online Clients", ("metrics.online_clients",), ""),
         ("Ping", ("metrics.ping", "metrics.ping_ms"), " ms"),
         ("Packet Loss", ("metrics.packet_loss", "metrics.packet_loss_percent"), " %"),
         ("Thermal Status", ("thermal.status", "thermal_status"), ""),
@@ -129,8 +180,10 @@ class RouterCard(ElevatedCardWidget):
         ip = str(nested(self.data, "ip", "identity.ip") or "")
         role = nested(self.data, "role", "identity.role") or "UNKNOWN"
         model = nested(self.data, "model", "identity.model", "identity.hardware") or "Xiaomi Router"
+        display_name = nested(self.data, "display_name", "identity.display_name")
         role_text = str(getattr(role, "value", role))
         online = self.data.get("online")
+        authenticated = bool(self.data.get("authenticated"))
         errors = tuple(self.data.get("errors") or ())
         last_seen = self.data.get("last_seen")
         self.setMinimumWidth(380)
@@ -140,7 +193,7 @@ class RouterCard(ElevatedCardWidget):
         root.setContentsMargins(20, 18, 20, 18)
         root.setSpacing(12)
         header = QGridLayout()
-        header.addWidget(SubtitleLabel(str(model)), 0, 0)
+        header.addWidget(SubtitleLabel(str(display_name or model)), 0, 0)
         badge = InfoBadge.success(role_text) if role_text == "MAIN" else InfoBadge.info(role_text)
         header.addWidget(badge, 0, 1)
         state_badge = (
@@ -151,12 +204,14 @@ class RouterCard(ElevatedCardWidget):
             else InfoBadge.info("UNKNOWN")
         )
         header.addWidget(state_badge, 0, 2)
+        if authenticated:
+            header.addWidget(InfoBadge.success("AUTH"), 0, 3)
         subtitle = ip or "N/A"
         if errors:
             subtitle = f"{subtitle} • {len(errors)} error(s)"
         elif last_seen is not None:
             subtitle = f"{subtitle} • seen"
-        header.addWidget(CaptionLabel(subtitle), 1, 0, 1, 3)
+        header.addWidget(CaptionLabel(subtitle), 1, 0, 1, 4 if authenticated else 3)
         header.setColumnStretch(0, 1)
         root.addLayout(header)
 
@@ -166,8 +221,14 @@ class RouterCard(ElevatedCardWidget):
         for label, paths, suffix in self._fields:
             if label == "CPU Load":
                 text = display(canonical_cpu_load_percent(self.data), suffix)
+            elif label == "RAM":
+                text = display(canonical_ram_usage_percent(self.data), suffix)
             elif label == "CPU Frequency (reported)":
                 text = _format_frequency(nested(self.data, *paths))
+            elif label == "Uptime":
+                text = _format_uptime(nested(self.data, *paths))
+            elif label in {"WAN ↓", "WAN ↑"}:
+                text = _format_rate_bps(nested(self.data, *paths))
             else:
                 text = display(nested(self.data, *paths), suffix)
             form.addRow(BodyLabel(label), StrongBodyLabel(text))
@@ -176,9 +237,10 @@ class RouterCard(ElevatedCardWidget):
         buttons = QGridLayout()
         buttons.setSpacing(8)
         web_available = bool(ip) and (self._port_open(80) or self._port_open(443))
+        login_label = "Re-login" if authenticated else "Login"
         for index, (text, signal) in enumerate(
             (
-                ("Login", self.authenticate),
+                (login_label, self.authenticate),
                 ("Open web UI", self.open_web),
                 ("Raw API", self.raw_api),
                 ("SSH", self.open_ssh),
@@ -186,7 +248,11 @@ class RouterCard(ElevatedCardWidget):
                 ("Telnet", self.open_telnet),
             )
         ):
-            button = PrimaryPushButton(text) if index == 0 else PushButton(text)
+            button = (
+                PushButton(text)
+                if authenticated and index == 0
+                else (PrimaryPushButton(text) if index == 0 else PushButton(text))
+            )
             button.clicked.connect(lambda _checked=False, s=signal, host=ip: s.emit(host))
             if text == "Open web UI":
                 button.setEnabled(web_available)
@@ -196,6 +262,7 @@ class RouterCard(ElevatedCardWidget):
                 button.setEnabled(bool(ip) and self._port_open(23))
             buttons.addWidget(button, index // 3, index % 3)
         root.addLayout(buttons)
+        root.addStretch()
 
     def _port_open(self, port: int) -> bool:
         ports = as_mapping(nested(self.data, "ports"))
