@@ -208,14 +208,12 @@ def test_ssh_prompts_keep_window_busy_until_collection_is_submitted(monkeypatch)
     assert window.busy is True
 
 
-def test_authenticate_does_not_prompt_while_an_operation_is_busy(monkeypatch) -> None:
+def test_authenticate_does_not_prompt_while_an_operation_is_busy() -> None:
     class Window:
         busy = True
 
-    def unexpected_prompt(*_args, **_kwargs):
-        raise AssertionError("authentication prompt must not open while busy")
-
-    monkeypatch.setattr(main_window_module.QInputDialog, "getText", unexpected_prompt)
+        def _prompt_router_password(self, _ip):
+            raise AssertionError("authentication prompt must not open while busy")
 
     MainWindow.authenticate(Window(), "192.168.31.1")  # type: ignore[arg-type]
 

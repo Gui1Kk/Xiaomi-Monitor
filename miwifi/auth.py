@@ -27,6 +27,10 @@ class AuthenticationError(RuntimeError):
     pass
 
 
+class AuthenticationRejected(AuthenticationError):
+    """The router explicitly refused the password (not a timeout or transport error)."""
+
+
 def validate_router_base_url(base_url: str) -> str:
     """Ensure MiWiFi client targets only HTTP(S) LAN/local router endpoints."""
     cleaned = base_url.strip().rstrip("/")
@@ -109,6 +113,7 @@ class AuthResult:
 class _AttemptOutcome:
     token: str | None = None
     invalid_nonce: bool = False
+    rejected: bool = False
 
 
 class MiWifiAuthenticator:
@@ -173,6 +178,7 @@ class MiWifiAuthenticator:
         alternate = AuthAlgorithm.SHA1 if preferred is AuthAlgorithm.SHA256 else AuthAlgorithm.SHA256
         client = self._client or httpx.AsyncClient(verify=False, trust_env=False)
         owns_client = self._client is None
+        rejected = False
         try:
             for algorithm in (preferred, alternate):
                 nonce_retried = False
@@ -180,6 +186,7 @@ class MiWifiAuthenticator:
                     nonce = self._generate_nonce()
                     password_hash = compute_password_hash(password, key, nonce, algorithm)
                     result = await self._attempt(client, nonce, password_hash)
+                    rejected = rejected or result.rejected
                     if result.token:
                         return AuthResult(stok=result.token, algorithm=algorithm)
                     if result.invalid_nonce and not nonce_retried:
@@ -192,7 +199,8 @@ class MiWifiAuthenticator:
         finally:
             if owns_client:
                 await client.aclose()
-        raise AuthenticationError("authentication rejected after detected algorithm and one fallback")
+        error = AuthenticationRejected if rejected else AuthenticationError
+        raise error("authentication rejected after detected algorithm and one fallback")
 
     def _generate_nonce(self) -> str:
         client_mac = self._client_mac_provider().strip().lower().replace("-", ":")
@@ -222,7 +230,7 @@ class MiWifiAuthenticator:
         if response.status_code == 404:
             raise AuthenticationError("login endpoint missing (HTTP 404)")
         if response.status_code in {401, 403}:
-            return _AttemptOutcome()
+            return _AttemptOutcome(rejected=True)
         try:
             response.raise_for_status()
         except httpx.HTTPError:
@@ -238,7 +246,7 @@ class MiWifiAuthenticator:
             if code in {1582, "1582"}:
                 return _AttemptOutcome(invalid_nonce=True)
             if code in {401, 403, -6, "401", "403", "-6"}:
-                return _AttemptOutcome()
+                return _AttemptOutcome(rejected=True)
             if code not in {None, 0, "0"}:
                 raise AuthenticationError(f"login endpoint returned code {code}")
         token = _deep_find(body, {"token", "stok"}) if isinstance(body, Mapping) else None

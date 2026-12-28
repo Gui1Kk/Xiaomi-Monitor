@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import ipaddress
+import re
 import sys
 from ctypes import wintypes
 
@@ -21,6 +22,14 @@ def _validate_router_ip(ip: str) -> str:
     if not isinstance(address, ipaddress.IPv4Address) or not address.is_private or address.is_link_local:
         raise ValueError("router address must be a private non-link-local IPv4 address")
     return str(address)
+
+
+def normalize_mac(mac: str | None) -> str | None:
+    """Canonical MAC, or ``None`` when the device identity is unknown."""
+    cleaned = (mac or "").strip().replace("-", ":").casefold()
+    if cleaned == "00:00:00:00:00:00" or not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", cleaned):
+        return None
+    return cleaned
 
 
 if sys.platform == "win32":
@@ -68,7 +77,11 @@ if sys.platform == "win32":
 
 
 class CredentialStore:
-    """Stores router passwords exclusively in Windows Credential Manager."""
+    """Stores router passwords exclusively in Windows Credential Manager.
+
+    Each entry is bound to the router MAC: the same private IP on another
+    network is a different device and must never receive the password.
+    """
 
     @property
     def available(self) -> bool:
@@ -81,15 +94,18 @@ class CredentialStore:
     def __repr__(self) -> str:
         return f"CredentialStore(available={self.available!r})"
 
-    def get_password(self, ip: str) -> str | None:
+    def get_password(self, ip: str, mac: str | None) -> str | None:
         target = self._target(ip)
-        if not self.available:
+        identity = normalize_mac(mac)
+        if not self.available or identity is None:
             return None
         cred_ptr = _PCREDENTIALW()
         if not _advapi32.CredReadW(target, _CRED_TYPE_GENERIC, 0, ctypes.byref(cred_ptr)):
             return None
         try:
             cred = cred_ptr.contents
+            if cred.Comment != identity:
+                return None
             size = int(cred.CredentialBlobSize)
             if size <= 0 or not cred.CredentialBlob:
                 return None
@@ -101,9 +117,10 @@ class CredentialStore:
         finally:
             _advapi32.CredFree(cred_ptr)
 
-    def set_password(self, ip: str, password: str) -> bool:
+    def set_password(self, ip: str, mac: str | None, password: str) -> bool:
         target = self._target(ip)
-        if not self.available or not password:
+        identity = normalize_mac(mac)
+        if not self.available or not password or identity is None:
             return False
         blob = password.encode("utf-16-le")
         buf = (ctypes.c_ubyte * len(blob)).from_buffer_copy(blob)
@@ -111,7 +128,7 @@ class CredentialStore:
         cred.Flags = 0
         cred.Type = _CRED_TYPE_GENERIC
         cred.TargetName = target
-        cred.Comment = "Xiaomi Mesh Monitor router password"
+        cred.Comment = identity
         cred.CredentialBlobSize = len(blob)
         cred.CredentialBlob = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte))
         cred.Persist = _CRED_PERSIST_LOCAL_MACHINE
@@ -141,7 +158,7 @@ class CredentialStore:
             err = ctypes.get_last_error()
             if err == _ERROR_NOT_FOUND:
                 return 0
-            return 0
+            raise ctypes.WinError(err)
         targets: list[str] = []
         try:
             for index in range(int(count.value)):
@@ -157,4 +174,4 @@ class CredentialStore:
         return removed
 
 
-__all__ = ["CredentialStore"]
+__all__ = ["CredentialStore", "normalize_mac"]

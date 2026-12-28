@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -353,6 +354,23 @@ async def probe_init_info(
     return discovery
 
 
+_MAX_TOPOLOGY_DEPTH = 50
+
+
+def _too_deep(value: Any) -> bool:
+    """Reject hostile nesting before the recursive topology walkers see it."""
+    stack = [(value, 1)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > _MAX_TOPOLOGY_DEPTH:
+            return True
+        if isinstance(current, Mapping):
+            stack.extend((child, depth + 1) for child in current.values())
+        elif isinstance(current, list):
+            stack.extend((child, depth + 1) for child in current)
+    return False
+
+
 TOPO_GRAPH_PUBLIC_PATH = "/cgi-bin/luci/api/misystem/topo_graph"
 
 
@@ -370,7 +388,9 @@ async def probe_topo_graph(
         if response.status_code != 200 or len(response.content) > 1_048_576:
             return None
         payload = response.json()
-        if not isinstance(payload, Mapping) or payload.get("code") not in {None, 0, "0"}:
+        if not isinstance(payload, Mapping) or payload.get("code") not in (None, 0, "0"):
+            return None
+        if _too_deep(payload):
             return None
         for key in ("graph", "topo"):
             section = payload.get(key)
@@ -384,30 +404,26 @@ async def probe_topo_graph(
 def _parse_optional_float(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
-        stripped = value.strip()
-        if not stripped:
-            return None
-        try:
-            return float(stripped)
-        except ValueError:
-            return None
-    return None
+    if not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _parse_link_rate_mbps(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        rate = float(value)
-        return rate if rate > 0 else None
+        rate = _parse_optional_float(value)
+        return rate if rate is not None and rate > 0 else None
     if isinstance(value, str):
         match = re.fullmatch(r"\s*([0-9]+(?:\.[0-9]+)?)\s*(?:mbps|m)?\s*", value, re.IGNORECASE)
         if match:
-            rate = float(match.group(1))
-            return rate if rate > 0 else None
+            rate = _parse_optional_float(match.group(1))
+            return rate if rate is not None and rate > 0 else None
     return None
 
 
@@ -651,8 +667,9 @@ async def discover_routers(
     concurrency: int = 16,
     client: httpx.AsyncClient | None = None,
     manual_hosts: tuple[str, ...] = (),
+    only_manual: bool = False,
 ) -> tuple[RouterDiscovery, ...]:
-    candidates = candidate_hosts(network)
+    candidates = [] if only_manual else candidate_hosts(network)
     known = {ip for ip, _source in candidates}
     for host in manual_hosts:
         valid_host = _valid_lan_ipv4(host, network)

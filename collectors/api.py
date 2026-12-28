@@ -61,7 +61,7 @@ def _parse_number(value: Any) -> float | None:
             return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
 
@@ -96,8 +96,8 @@ def parse_frequency_hz(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        number = float(value)
-        return number if math.isfinite(number) and number >= 0 else None
+        number = _parse_number(value)
+        return number if number is not None and number >= 0 else None
     if not isinstance(value, str):
         return None
     match = _FREQ_RE.fullmatch(value)
@@ -113,7 +113,8 @@ def parse_frequency_hz(value: Any) -> float | None:
         "khz": 1_000.0,
         "hz": 1.0,
     }
-    return number * multipliers[unit]
+    hertz = number * multipliers[unit]
+    return hertz if math.isfinite(hertz) else None
 
 
 def parse_bytes(value: Any) -> int | None:
@@ -121,8 +122,8 @@ def parse_bytes(value: Any) -> int | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        number = float(value)
-        return int(number) if math.isfinite(number) and number >= 0 else None
+        number = _parse_number(value)
+        return int(number) if number is not None and number >= 0 else None
     if not isinstance(value, str):
         return None
     match = _BYTES_RE.fullmatch(value)
@@ -139,7 +140,8 @@ def parse_bytes(value: Any) -> int | None:
         "kb": 1024,
         "b": 1,
     }
-    return int(number * multipliers[unit])
+    size = number * multipliers[unit]
+    return int(size) if math.isfinite(size) else None
 
 
 def _normalize_api_temperature_c(value: Any) -> float | None:

@@ -7,7 +7,6 @@ import httpx
 import pytest
 
 import diagnostics.service as service_module
-import xiaomi_mesh_monitor.ui.main_window as main_window_module
 from diagnostics.service import MonitorService
 from discovery.routers import RouterDiscovery
 from miwifi.auth import AuthAlgorithm, AuthenticationError, AuthResult
@@ -28,7 +27,7 @@ def _discovery(ip: str = "192.168.31.1") -> RouterDiscovery:
     )
 
 
-def test_authentication_modal_blocks_timer_refresh_until_it_closes(monkeypatch) -> None:
+def test_authentication_modal_blocks_timer_refresh_until_it_closes() -> None:
     submitted: list[str] = []
 
     class Bridge:
@@ -47,9 +46,9 @@ def test_authentication_modal_blocks_timer_refresh_until_it_closes(monkeypatch) 
 
     def prompt(*_args, **_kwargs):
         MainWindow.refresh(window)  # type: ignore[arg-type]
-        return "", False
+        return "", False, False
 
-    monkeypatch.setattr(main_window_module.QInputDialog, "getText", prompt)
+    window._prompt_router_password = prompt
 
     MainWindow.authenticate(window, "192.168.31.1")  # type: ignore[arg-type]
 

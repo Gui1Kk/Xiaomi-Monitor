@@ -24,6 +24,7 @@ from discovery import (
     extract_mesh_node_metrics,
     probe_ports,
     probe_topo_graph,
+    read_neighbors,
     topology_candidate_hosts,
 )
 from miwifi import MiWifiClient
@@ -79,6 +80,8 @@ class MonitorService:
     """
 
     SSH_METRIC_TTL_SECONDS = 30.0
+    TOPOLOGY_TTL_SECONDS = 30.0
+    CANDIDATE_RETRY_SECONDS = 60.0
 
     def __init__(
         self,
@@ -103,6 +106,8 @@ class MonitorService:
         self._active_ssh: set[SshCollector] = set()
         self._ssh_observations: dict[str, tuple[float, dict[str, Any | None]]] = {}
         self._ssh_errors: dict[str, tuple[str, ...]] = {}
+        self._topology_metrics: dict[str, dict[str, Any]] = {}
+        self._candidate_failures: dict[str, float] = {}
         self._closing = False
         self._external = ExternalMetricsCollector(timeout=request_timeout)
 
@@ -189,15 +194,24 @@ class MonitorService:
                     self_ip=snapshot.ip,
                 )
             merged_metrics = dict(snapshot.metrics)
+            # Values this method filled in last time are not collector data: drop
+            # them so the current topology decides instead of the first one seen.
+            for key, value in self._topology_metrics.get(snapshot.ip, {}).items():
+                if merged_metrics.get(key) == value:
+                    merged_metrics[key] = None
             mesh_metrics = extract_mesh_node_metrics(shared_topology, snapshot.ip)
             if own_topology is not None and own_topology is not shared_topology:
                 for key, value in extract_mesh_node_metrics(
                     own_topology, snapshot.ip
                 ).items():
                     mesh_metrics.setdefault(key, value)
-            for key, value in mesh_metrics.items():
-                if merged_metrics.get(key) is None:
-                    merged_metrics[key] = value
+            filled = {
+                key: value
+                for key, value in mesh_metrics.items()
+                if merged_metrics.get(key) is None
+            }
+            merged_metrics.update(filled)
+            self._topology_metrics[snapshot.ip] = filled
             reconciled.append(
                 replace(
                     snapshot,
@@ -232,6 +246,7 @@ class MonitorService:
                 network,
                 timeout=self.discovery_timeout,
                 manual_hosts=extra_hosts,
+                only_manual=True,
             )
             new_discoveries = tuple(
                 item for item in expanded if item.ip not in known_ips
@@ -241,6 +256,19 @@ class MonitorService:
                 public_topos.update(
                     await self._probe_public_topologies(new_discoveries)
                 )
+        known_macs = {neighbor.ip for neighbor in network.neighbors}
+        if any(item.ip not in known_macs for item in discoveries):
+            # The probes above filled ARP entries that were cold at first read.
+            fresh = await asyncio.to_thread(read_neighbors)
+            network = replace(
+                network,
+                neighbors=(
+                    *network.neighbors,
+                    *(item for item in fresh if item.ip not in known_macs),
+                ),
+            )
+        self._candidate_failures.clear()
+        self._topology_metrics.clear()
         await self._reconcile_router_sessions(discoveries)
         self._discoveries = {item.ip: item for item in discoveries}
         snapshots = list(
@@ -429,15 +457,21 @@ class MonitorService:
                 topology_candidates.update(
                     topology_candidate_hosts(snapshot.metrics.get(key), network)
                 )
+        now = time.monotonic()
         new_candidates = tuple(
-            sorted(topology_candidates.difference(self._discoveries))
+            ip
+            for ip in sorted(topology_candidates.difference(self._discoveries))
+            if now - self._candidate_failures.get(ip, -self.CANDIDATE_RETRY_SECONDS)
+            >= self.CANDIDATE_RETRY_SECONDS
         )
         if new_candidates:
             expanded = await discover_routers(
                 network,
                 timeout=self.discovery_timeout,
                 manual_hosts=new_candidates,
+                only_manual=True,
             )
+            self._candidate_failures.update(dict.fromkeys(new_candidates, now))
             new_discoveries = [
                 item for item in expanded if item.ip not in self._discoveries
             ]
@@ -495,6 +529,13 @@ class MonitorService:
             metrics.update(api_metrics)
             self._update_collector_errors(previous.ip, api_metrics, api_errors)
         else:
+            # Without a session nothing below refreshes API data, so do not keep
+            # showing the last authenticated values as if they were current.
+            fresh_ssh = self._ssh_observations.get(previous.ip, (0.0, {}))[1]
+            for collector in DEFAULT_COLLECTORS:
+                for name in collector.fields:
+                    if name != "mesh_topology" and name in metrics:
+                        metrics[name] = fresh_ssh.get(name)
             schedule = self._collector_last_run.setdefault(previous.ip, {})
             now = time.monotonic()
             if "mesh" not in schedule or now - schedule["mesh"] >= 10.0:
@@ -508,6 +549,9 @@ class MonitorService:
                     )
                 if topo:
                     metrics["mesh_topology"] = topo
+                    schedule["mesh_seen"] = now
+                elif now - schedule.setdefault("mesh_seen", now) > self.TOPOLOGY_TTL_SECONDS:
+                    metrics["mesh_topology"] = None
         topology = metrics.get("mesh_topology")
         role, evidence = classify_router(
             discovery.info,

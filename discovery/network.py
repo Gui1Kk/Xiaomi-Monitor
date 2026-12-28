@@ -187,6 +187,11 @@ def _portable_neighbors(runner: Runner, timeout: float) -> tuple[Neighbor, ...]:
     return tuple(found.values())
 
 
+def read_neighbors(*, runner: Runner = _run, timeout: float = 4.0) -> tuple[Neighbor, ...]:
+    """Re-read the ARP table, e.g. after probes made cold entries available."""
+    return _portable_neighbors(runner, timeout)
+
+
 def discover_network(*, runner: Runner = _run, timeout: float = 4.0) -> NetworkContext:
     """Return the best available local IPv4 context without changing network state."""
     errors: list[str] = []

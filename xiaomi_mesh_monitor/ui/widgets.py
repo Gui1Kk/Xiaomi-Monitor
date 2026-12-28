@@ -4,7 +4,7 @@ import math
 from dataclasses import asdict, is_dataclass
 from typing import Any
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QFormLayout, QGridLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
@@ -193,7 +193,9 @@ class RouterCard(ElevatedCardWidget):
         root.setContentsMargins(20, 18, 20, 18)
         root.setSpacing(12)
         header = QGridLayout()
-        header.addWidget(SubtitleLabel(str(display_name or model)), 0, 0)
+        title = SubtitleLabel(str(display_name or model))
+        title.setTextFormat(Qt.TextFormat.PlainText)
+        header.addWidget(title, 0, 0)
         badge = InfoBadge.success(role_text) if role_text == "MAIN" else InfoBadge.info(role_text)
         header.addWidget(badge, 0, 1)
         state_badge = (

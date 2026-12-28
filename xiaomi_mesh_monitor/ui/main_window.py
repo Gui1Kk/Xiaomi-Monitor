@@ -5,9 +5,11 @@ import inspect
 import ipaddress
 import json
 import logging
+import math
 import shutil
 import subprocess
 import threading
+import time
 import uuid
 import webbrowser
 from collections.abc import Callable
@@ -69,7 +71,6 @@ from xiaomi_mesh_monitor.ui.widgets import (
 )
 
 logger = logging.getLogger(__name__)
-_ORIGINAL_INPUT_GET_TEXT = QInputDialog.getText
 
 HISTORY_METRICS: dict[str, tuple[str, ...]] = {
     "temperature": ("metrics.temperature", "metrics.temperature_c"),
@@ -173,7 +174,7 @@ class MainWindow(FluentWindow):
         self.busy = False
         self._queued_action: tuple[str, Callable[[], None]] | None = None
         self._pending_login: tuple[str, str, bool] | None = None
-        self._auto_login_attempted: set[str] = set()
+        self._auto_login_retry_at: dict[str, float] = {}
         self._auto_login_failed_ips: set[str] = set()
         self._recent_failures: list[str] = []
         self.active_test: tuple[str, str] | None = None
@@ -459,8 +460,15 @@ class MainWindow(FluentWindow):
         )
 
     def _forget_saved_passwords(self) -> None:
-        removed = self.credentials.clear_all()
-        self._auto_login_attempted.clear()
+        if self._pending_login is not None:
+            # A login still in flight must not save its password after this click.
+            self._pending_login = (*self._pending_login[:2], False)
+        try:
+            removed = self.credentials.clear_all()
+        except OSError as exc:
+            self.statusBar().showMessage(f"Could not clear saved passwords: {exc}")
+            return
+        self._auto_login_retry_at.clear()
         self._auto_login_failed_ips.clear()
         self.auto_login_enabled.setChecked(False)
         self.settings.setValue("auth/auto_login", False)
@@ -579,15 +587,19 @@ class MainWindow(FluentWindow):
             return
         if operation == "auto_login":
             failures = dict(result or {}) if isinstance(result, dict) else {}
-            if hasattr(self, "_auto_login_failed_ips"):
-                self._auto_login_failed_ips = set(failures)
+            self._auto_login_failed_ips |= set(failures)
+            for failed_ip, reason in failures.items():
+                self._auto_login_retry_at[failed_ip] = math.inf
+                if reason == "AuthenticationRejected":
+                    # Retrying a refused password on every launch can lock the router.
+                    self.credentials.delete_password(failed_ip)
             if failures:
-                summary = ", ".join(sorted(failures))
+                summary = ", ".join(f"{ip} ({why})" for ip, why in sorted(failures.items()))
                 entry = f"{datetime.now(UTC).isoformat()} auto_login: failed for {summary}"
                 self._recent_failures = [*self._recent_failures[-19:], entry]
                 self.diagnostics_text.appendPlainText(entry)
                 self.statusBar().showMessage(
-                    f"Auto-login failed for {summary} — click Login to update password"
+                    f"Auto-login failed for {summary} — click Login to try again"
                 )
             else:
                 self.statusBar().showMessage("Auto-login completed")
@@ -600,22 +612,20 @@ class MainWindow(FluentWindow):
                 self._pending_login = None
             if pending is not None:
                 auth_ip, auth_password, remember = pending
-                if hasattr(self, "_auto_login_attempted"):
-                    self._auto_login_attempted.discard(auth_ip)
-                if hasattr(self, "_auto_login_failed_ips"):
-                    self._auto_login_failed_ips.discard(auth_ip)
-                creds = getattr(self, "credentials", None)
-                if (
-                    remember
-                    and creds is not None
-                    and creds.available
-                    and creds.set_password(auth_ip, auth_password)
+                self._auto_login_retry_at.pop(auth_ip, None)
+                self._auto_login_failed_ips.discard(auth_ip)
+                if not remember:
+                    self.credentials.delete_password(auth_ip)
+                elif self.credentials.set_password(
+                    auth_ip, self._router_mac(auth_ip), auth_password
                 ):
-                    if hasattr(self, "auto_login_enabled"):
-                        self.auto_login_enabled.setChecked(True)
-                    if hasattr(self, "settings"):
-                        self.settings.setValue("auth/auto_login", True)
-                        self.settings.sync()
+                    self.auto_login_enabled.setChecked(True)
+                    self.settings.setValue("auth/auto_login", True)
+                    self.settings.sync()
+                else:
+                    self.statusBar().showMessage(
+                        f"Logged in to {auth_ip}, but Windows did not save the password"
+                    )
         if result is not None:
             self.state = result
             self._render_state()
@@ -626,7 +636,7 @@ class MainWindow(FluentWindow):
         ):
             summary = ", ".join(sorted(self._auto_login_failed_ips))
             self.statusBar().showMessage(
-                f"Auto-login failed for {summary} — click Login to update password"
+                f"Auto-login failed for {summary} — click Login to try again"
             )
         if operation == "ssh_collect":
             self.pending_ssh_ip = None
@@ -639,9 +649,17 @@ class MainWindow(FluentWindow):
             QTimer.singleShot(0, self.refresh)
         if operation == "startup" and not self.refresh_timer.isActive():
             self.refresh_timer.start()
+        user_action_waiting = getattr(self, "_queued_action", None) is not None
         self._drain_queued_action()
-        if operation == "startup" and not self.busy and self._queued_action is None:
+        if operation in {"startup", "refresh"} and not user_action_waiting:
             self._maybe_start_auto_login()
+
+    def _router_mac(self, ip: str) -> str | None:
+        for router in as_mapping(self.state).get("routers") or ():
+            data = as_mapping(router)
+            if nested(data, "identity.ip", "ip") == ip:
+                return nested(data, "mac", "identity.mac")
+        return None
 
     def _maybe_start_auto_login(self) -> None:
         if (
@@ -652,14 +670,15 @@ class MainWindow(FluentWindow):
         ):
             return
         targets: list[tuple[str, str]] = []
+        now = time.monotonic()
         for router in as_mapping(self.state).get("routers") or ():
             data = as_mapping(router)
             ip = str(nested(data, "identity.ip", "ip") or "")
-            if not ip or bool(data.get("authenticated")) or ip in self._auto_login_attempted:
+            if not ip or bool(data.get("authenticated")) or now < self._auto_login_retry_at.get(ip, 0.0):
                 continue
-            saved = self.credentials.get_password(ip)
+            saved = self.credentials.get_password(ip, self._router_mac(ip))
             if saved:
-                self._auto_login_attempted.add(ip)
+                self._auto_login_retry_at[ip] = now + 60.0
                 targets.append((ip, saved))
         if not targets:
             return
@@ -1006,15 +1025,6 @@ class MainWindow(FluentWindow):
         dialog.exec()
 
     def _prompt_router_password(self, ip: str) -> tuple[str, bool, bool]:
-        if QInputDialog.getText is not _ORIGINAL_INPUT_GET_TEXT:
-            password, accepted = QInputDialog.getText(
-                self,
-                "Router authentication",
-                f"Administrative password for {ip}:\nStored in memory only.",
-                QLineEdit.EchoMode.Password,
-            )
-            return password, MainWindow._is_auto_login_enabled(self), accepted
-
         dialog = QDialog(self)
         dialog.setWindowTitle("Router authentication")
         dialog.setMinimumWidth(380)
@@ -1058,12 +1068,7 @@ class MainWindow(FluentWindow):
         # opening it rather than only after the user submits credentials.
         self._set_busy(True, f"Awaiting authentication for {ip}…")
         try:
-            prompt = getattr(self, "_prompt_router_password", None)
-            password, remember, accepted = (
-                prompt(ip)
-                if callable(prompt)
-                else MainWindow._prompt_router_password(self, ip)
-            )
+            password, remember, accepted = self._prompt_router_password(ip)
         except BaseException:
             self._set_busy(False, "Authentication cancelled")
             MainWindow._drain_queued_action(self)
