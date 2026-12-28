@@ -5,7 +5,6 @@ from typing import Any
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
-    QFrame,
     QGridLayout,
     QHBoxLayout,
     QSizePolicy,
@@ -22,6 +21,7 @@ from qfluentwidgets import (
     InfoBadge,
     MessageBoxBase,
     PasswordLineEdit,
+    PlainTextEdit,
     PrimaryPushButton,
     ProgressBar,
     PushButton,
@@ -30,6 +30,7 @@ from qfluentwidgets import (
     StrongBodyLabel,
     SubtitleLabel,
     Theme,
+    getFont,
 )
 from qfluentwidgets import FluentIcon as FIF
 
@@ -101,7 +102,7 @@ class MeshMap(QWidget):
 
     router_selected = Signal(str)
 
-    _BOX = QSize(220, 64)
+    _BOX = QSize(250, 64)
     _ROW = 84
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -111,7 +112,7 @@ class MeshMap(QWidget):
         self._boxes: list[tuple[QRectF, str]] = []
         self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setMinimumWidth(3 * self._BOX.width() + 120)
+        self.setMinimumWidth(3 * self._BOX.width() + 100)
         self.setFixedHeight(self._ROW + 16)
 
     def set_state(self, internet: bool | None, routers: list[Any], gateway: str = "") -> None:
@@ -153,12 +154,9 @@ class MeshMap(QWidget):
         painter.drawEllipse(QPointF(rect.right() - 16, rect.top() + 16), 4, 4)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         text = rect.adjusted(48, 10, -28, -10)
-        font = QFont(self.font())
-        font.setPixelSize(14)
-        font.setWeight(QFont.Weight.DemiBold)
-        for content, shade, flag in (
-            (title, "#ffffff", Qt.AlignmentFlag.AlignTop),
-            (subtitle, "#b4b4b4", Qt.AlignmentFlag.AlignBottom),
+        for content, shade, flag, font in (
+            (title, "#ffffff", Qt.AlignmentFlag.AlignTop, getFont(14, QFont.Weight.DemiBold)),
+            (subtitle, "#b4b4b4", Qt.AlignmentFlag.AlignBottom, getFont(12)),
         ):
             painter.setFont(font)
             painter.setPen(QColor(shade))
@@ -166,8 +164,6 @@ class MeshMap(QWidget):
                 content, Qt.TextElideMode.ElideRight, int(text.width())
             )
             painter.drawText(text, flag | Qt.AlignmentFlag.AlignLeft, elided)
-            font.setPixelSize(12)
-            font.setWeight(QFont.Weight.Normal)
 
     def _draw_link(
         self, painter: QPainter, start: QRectF, end: QRectF, label: str, color: str, solid: bool
@@ -181,8 +177,7 @@ class MeshMap(QWidget):
         painter.setPen(QPen(QColor(color), 2, style))
         painter.drawPath(path)
         if label:
-            font = QFont(self.font())
-            font.setPixelSize(12)
+            font = getFont(12)
             painter.setFont(font)
             painter.setPen(QColor("#c8c8c8"))
             area = QRectF(a.x() + 6, b.y() - 22, max(0.0, b.x() - a.x() - 12), 18)
@@ -291,6 +286,8 @@ class RouterCard(SimpleCardWidget):
         header = QHBoxLayout()
         header.setSpacing(8)
         self.title = SubtitleLabel()
+        # The router chooses its own name: never render it as HTML.
+        self.title.setTextFormat(Qt.TextFormat.PlainText)
         header.addWidget(self.title)
         header.addStretch()
         self.role_badge = InfoBadge.info("")
@@ -299,6 +296,7 @@ class RouterCard(SimpleCardWidget):
         header.addWidget(self.state_badge)
         root.addLayout(header)
         self.subtitle = CaptionLabel()
+        self.subtitle.setTextFormat(Qt.TextFormat.PlainText)
         self.subtitle.setTextColor(QColor("#606060"), QColor("#a8a8a8"))
         root.addWidget(self.subtitle)
 
@@ -421,7 +419,9 @@ class LoginDialog(MessageBoxBase):
         self, name: str, ip: str, *, can_remember: bool, remember: bool, parent: QWidget
     ) -> None:
         super().__init__(parent)
-        self.viewLayout.addWidget(SubtitleLabel(f"Entrar em {name}"))
+        title = SubtitleLabel(f"Entrar em {name}")
+        title.setTextFormat(Qt.TextFormat.PlainText)
+        self.viewLayout.addWidget(title)
         intro = BodyLabel(f"Use a senha de administrador do roteador {ip}, a mesma da página dele.")
         intro.setWordWrap(True)
         self.viewLayout.addWidget(intro)
@@ -448,8 +448,14 @@ class LoginDialog(MessageBoxBase):
         self.password.setFocus()
 
 
-class Separator(QFrame):
-    def __init__(self) -> None:
-        super().__init__()
-        self.setFixedHeight(1)
-        self.setStyleSheet("background: rgba(255, 255, 255, 20); border: none;")
+class TextDialog(MessageBoxBase):
+    def __init__(self, title: str, text: str, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.viewLayout.addWidget(SubtitleLabel(title))
+        view = PlainTextEdit()
+        view.setReadOnly(True)
+        view.setPlainText(text)
+        view.setMinimumSize(720, 420)
+        self.viewLayout.addWidget(view)
+        self.yesButton.setText("Fechar")
+        self.hideCancelButton()

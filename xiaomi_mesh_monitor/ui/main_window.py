@@ -21,18 +21,17 @@ from typing import Any
 
 import pyqtgraph as pg
 from PySide6.QtCore import QObject, QSettings, Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QCloseEvent, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QDialog,
-    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
     QHBoxLayout,
+    QHeaderView,
     QInputDialog,
     QLineEdit,
     QMessageBox,
-    QSplitter,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -40,15 +39,22 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
-    CardWidget,
     CheckBox,
+    ComboBox,
     DoubleSpinBox,
     FluentWindow,
+    IndeterminateProgressBar,
+    InfoBar,
+    InfoBarPosition,
     LineEdit,
     NavigationItemPosition,
     PlainTextEdit,
+    PrimaryPushButton,
     PushButton,
     ScrollArea,
+    SearchLineEdit,
+    SegmentedWidget,
+    SimpleCardWidget,
     StrongBodyLabel,
     TableWidget,
     TitleLabel,
@@ -59,27 +65,45 @@ from storage import sanitize
 from xiaomi_mesh_monitor.app.credentials import CredentialStore
 from xiaomi_mesh_monitor.app.paths import export_dir
 from xiaomi_mesh_monitor.app.thermal_experiments import ThermalExperimentStore
-from xiaomi_mesh_monitor.ui.theme import PLOT_BACKGROUND
-from xiaomi_mesh_monitor.ui.widgets import (
-    RouterCard,
-    StatusLine,
+from xiaomi_mesh_monitor.ui.formatting import (
+    DETAIL_GROUPS,
+    MISSING,
+    PORT_TEXT,
+    ROLE_TEXT,
+    alert_messages,
     as_mapping,
     canonical_cpu_load_percent,
     canonical_ram_usage_percent,
+    client_rows,
+    decimal,
     display,
+    field_text,
+    format_rate,
+    measure,
     nested,
+    number,
+    port_state,
+    router_ip,
+    router_name,
+    router_role,
+)
+from xiaomi_mesh_monitor.ui.theme import PLOT_BACKGROUND, SERIES_COLORS
+from xiaomi_mesh_monitor.ui.widgets import (
+    KpiTile,
+    LoginDialog,
+    MeshMap,
+    RouterCard,
+    StatusLine,
+    TextDialog,
+    clear_layout,
 )
 
 logger = logging.getLogger(__name__)
 
+HISTORY_SECONDS = 86_400
 HISTORY_METRICS: dict[str, tuple[str, ...]] = {
     "temperature": ("metrics.temperature", "metrics.temperature_c"),
     "cpu_load": ("metrics.cpu_load_percent", "metrics.cpu_load"),
-    "cpu_frequency": (
-        "metrics.cpu_frequency_hz",
-        "metrics.cpu_frequency",
-        "metrics.cpu_frequency_mhz",
-    ),
     "ram_usage": ("metrics.memory_usage_percent", "metrics.ram_usage_percent"),
     "wan_rx": ("metrics.wan_rx_bps",),
     "wan_tx": ("metrics.wan_tx_bps",),
@@ -88,11 +112,88 @@ HISTORY_METRICS: dict[str, tuple[str, ...]] = {
     "ping": ("metrics.ping", "metrics.ping_ms"),
     "loss": ("metrics.packet_loss", "metrics.packet_loss_percent"),
 }
+INTERNET = "Internet"
+# key -> (title, axis unit, multiplier from the stored unit)
+CHARTS: dict[str, tuple[str, str, float]] = {
+    "ping": ("Latência", "ms", 1),
+    "loss": ("Perda de pacotes", "%", 1),
+    "cpu_load": ("Processador", "%", 1),
+    "ram_usage": ("Memória", "%", 1),
+    "temperature": ("Temperatura", "°C", 1),
+    "wan_rx": ("Download da internet", "KB/s", 1 / 1024),
+    "wan_tx": ("Upload da internet", "KB/s", 1 / 1024),
+    "rssi": ("Sinal do mesh", "dBm", 1),
+    "mesh_link": ("Velocidade do link mesh", "Mbps", 1),
+}
+WINDOWS = (("5 min", 300), ("30 min", 1800), ("1 h", 3600), ("6 h", 21600), ("24 h", 86400))
+ALERT_CONTROLS = (
+    ("temperature_warning", "Temperatura alta a partir de (°C)", 0.0, 150.0, 75.0),
+    ("temperature_critical", "Temperatura crítica a partir de (°C)", 0.0, 150.0, 90.0),
+    ("cpu_load", "Uso do processador a partir de (%)", 0.0, 100.0, 90.0),
+    ("ram_usage", "Uso de memória a partir de (%)", 0.0, 100.0, 90.0),
+    ("packet_loss", "Perda de pacotes a partir de (%)", 0.0, 100.0, 2.0),
+    ("mesh_rssi", "Sinal do mesh abaixo de (dBm)", -120.0, 0.0, -70.0),
+)
+THERMAL_METRICS = {
+    "temperature": "Temperatura (°C)",
+    "ping": "Latência (ms)",
+    "jitter": "Variação da latência (ms)",
+    "packet_loss": "Perda de pacotes (%)",
+    "rssi": "Sinal do mesh (dBm)",
+    "mesh_link_rate": "Velocidade do link (Mbps)",
+}
+OPERATIONS = {
+    "startup": "A busca na rede",
+    "refresh": "A atualização",
+    "refresh_mesh": "A atualização do mesh",
+    "test_endpoints": "O teste de leitura",
+    "ssh_fingerprint": "A conexão SSH",
+    "ssh_collect": "A leitura por SSH",
+    "authenticate": "A entrada no roteador",
+    "auto_login": "A entrada automática",
+}
+
+
+def _history_values(data: dict[str, Any]) -> dict[str, float]:
+    values: dict[str, float] = {}
+    for metric, paths in HISTORY_METRICS.items():
+        if metric == "cpu_load":
+            value = canonical_cpu_load_percent(data)
+        elif metric == "ram_usage":
+            value = canonical_ram_usage_percent(data)
+        else:
+            value = number(nested(data, *paths))
+        if value is not None:
+            values[metric] = value
+    return values
+
+
+def _table(headers: list[str]) -> TableWidget:
+    table = TableWidget()
+    table.setColumnCount(len(headers))
+    table.setHorizontalHeaderLabels(headers)
+    table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    table.verticalHeader().hide()
+    table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+    return table
+
+
+def _fill(table: TableWidget, rows: list[tuple[str, ...]]) -> None:
+    table.setRowCount(len(rows))
+    for row, values in enumerate(rows):
+        for column, text in enumerate(values):
+            item = table.item(row, column)
+            if item is None:
+                table.setItem(row, column, QTableWidgetItem(text))
+            elif item.text() != text:
+                item.setText(text)
 
 
 class Bridge(QObject):
     completed = Signal(str, object)
     failed = Signal(str, str)
+    progress = Signal(object)
 
     def __init__(self, service: Any) -> None:
         super().__init__()
@@ -159,6 +260,7 @@ class MainWindow(FluentWindow):
         self,
         service: Any,
         experiment_store: ThermalExperimentStore,
+        *,
         credential_store: CredentialStore | None = None,
     ) -> None:
         super().__init__()
@@ -170,22 +272,28 @@ class MainWindow(FluentWindow):
         self.bridge = Bridge(service)
         self.bridge.completed.connect(self._operation_complete)
         self.bridge.failed.connect(self._operation_failed)
+        self.bridge.progress.connect(self._show_partial)
+        if hasattr(service, "on_progress"):
+            service.on_progress = self.bridge.progress.emit
         self.state: Any = None
         self.busy = False
-        self._queued_action: tuple[str, Callable[[], None]] | None = None
-        self._pending_login: tuple[str, str, bool] | None = None
+        self._queued_actions: dict[str, Callable[[], None]] = {}
+        self._login_open = False
+        # ip -> (password, remember) until the router answers; memory only.
+        self._pending_logins: dict[str, tuple[str, bool]] = {}
         self._auto_login_retry_at: dict[str, float] = {}
-        self._auto_login_failed_ips: set[str] = set()
         self._recent_failures: list[str] = []
         self.active_test: tuple[str, str] | None = None
         self.pending_ssh_ip: str | None = None
+        self.cards: dict[str, RouterCard] = {}
+        self._detail_ip = ""
         self.history: dict[str, list[tuple[float, float]]] = {}
-        self.history_loaded = False
         self._history_window_seconds = 300
         self.settings = QSettings("Gui1Kk", "XiaomiMeshMonitor")
 
         self.setWindowTitle("Xiaomi Mesh Monitor")
-        self.resize(1360, 860)
+        self.setMinimumSize(1000, 660)
+        self.resize(1280, 860)
         self.setMicaEffectEnabled(True)
         self._build_ui()
         self._preload_persisted_history()
@@ -193,7 +301,798 @@ class MainWindow(FluentWindow):
         self.refresh_timer = QTimer(self)
         self.refresh_timer.setInterval(5_000)
         self.refresh_timer.timeout.connect(self.refresh)
-        QTimer.singleShot(100, self.startup)
+        QTimer.singleShot(0, self.startup)
+
+    # ---- layout -----------------------------------------------------------
+
+    def statusBar(self) -> StatusLine:
+        return self.status_line
+
+    def _add_page(
+        self,
+        name: str,
+        icon: FIF,
+        text: str,
+        title: str,
+        position: NavigationItemPosition = NavigationItemPosition.TOP,
+        *,
+        scroll: bool = False,
+    ) -> tuple[QWidget, QVBoxLayout]:
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(36, 28, 36, 28)
+        layout.setSpacing(16)
+        layout.addWidget(TitleLabel(title))
+        page: QWidget = content
+        if scroll:
+            page = ScrollArea()
+            page.setWidgetResizable(True)
+            page.setWidget(content)
+            page.enableTransparentBackground()
+        page.setObjectName(name)
+        self.addSubInterface(page, icon, text, position)
+        return page, layout
+
+    @staticmethod
+    def _card(title: str) -> tuple[SimpleCardWidget, QVBoxLayout]:
+        card = SimpleCardWidget()
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
+        layout.addWidget(StrongBodyLabel(title))
+        return card, layout
+
+    def _build_ui(self) -> None:
+        self._build_overview()
+        self._build_details()
+        self._build_devices()
+        self._build_history()
+        self._build_thermal()
+        self._build_diagnostics()
+        self._build_settings()
+        self.navigationInterface.setExpandWidth(200)
+        self.navigationInterface.setMinimumExpandWidth(1100)
+        self.navigationInterface.expand(useAni=False)
+
+    def _build_overview(self) -> None:
+        self.overview_page, layout = self._add_page(
+            "overviewPage", FIF.HOME, "Início", "Sua rede", scroll=True
+        )
+        status = QHBoxLayout()
+        self.status_line = StatusLine("Procurando roteadores na rede…")
+        status.addWidget(self.status_line, 1)
+        self.rescan_button = PushButton(FIF.SYNC, "Procurar de novo")
+        self.rescan_button.clicked.connect(lambda: self.startup())
+        status.addWidget(self.rescan_button)
+        layout.addLayout(status)
+        self.loading_bar = IndeterminateProgressBar(start=False)
+        self.loading_bar.setVisible(False)
+        layout.addWidget(self.loading_bar)
+
+        self.alert_card = SimpleCardWidget()
+        alert_layout = QHBoxLayout(self.alert_card)
+        alert_layout.setContentsMargins(16, 12, 16, 12)
+        self.alert_text = BodyLabel()
+        self.alert_text.setWordWrap(True)
+        alert_layout.addWidget(self.alert_text)
+        self.alert_card.setVisible(False)
+        layout.addWidget(self.alert_card)
+
+        tiles = QHBoxLayout()
+        tiles.setSpacing(12)
+        self.internet_tile = KpiTile(FIF.GLOBE, "Internet")
+        self.traffic_tile = KpiTile(FIF.DOWNLOAD, "Download agora")
+        self.devices_tile = KpiTile(FIF.PEOPLE, "Aparelhos conectados")
+        self.routers_tile = KpiTile(FIF.WIFI, "Roteadores")
+        for tile in (self.internet_tile, self.traffic_tile, self.devices_tile, self.routers_tile):
+            tiles.addWidget(tile, 1)
+        layout.addLayout(tiles)
+
+        map_card, map_layout = self._card("Mapa do mesh")
+        self.mesh_map = MeshMap()
+        self.mesh_map.router_selected.connect(self.show_details)
+        map_layout.addWidget(self.mesh_map)
+        layout.addWidget(map_card)
+
+        self.empty_card, empty_layout = self._card("Nenhum roteador Xiaomi encontrado")
+        empty_text = BodyLabel(
+            "Confira se este computador está ligado à rede do roteador, por cabo ou Wi-Fi. "
+            "Se ele usa um endereço diferente do comum, informe o IP em Diagnóstico."
+        )
+        empty_text.setWordWrap(True)
+        empty_layout.addWidget(empty_text)
+        manual = PushButton(FIF.SEARCH, "Informar o IP do roteador")
+        manual.clicked.connect(lambda: self.switchTo(self.diagnostics_page))
+        empty_layout.addWidget(manual, 0, Qt.AlignmentFlag.AlignLeft)
+        self.empty_card.setVisible(False)
+        layout.addWidget(self.empty_card)
+
+        self.cards_layout = QGridLayout()
+        self.cards_layout.setSpacing(16)
+        self.cards_layout.setColumnStretch(0, 1)
+        self.cards_layout.setColumnStretch(1, 1)
+        layout.addLayout(self.cards_layout)
+        layout.addStretch()
+
+    def _build_details(self) -> None:
+        self.details_page, layout = self._add_page(
+            "detailsPage", FIF.WIFI, "Roteadores", "Detalhes do roteador", scroll=True
+        )
+        self.detail_tabs = SegmentedWidget()
+        layout.addWidget(self.detail_tabs, 0, Qt.AlignmentFlag.AlignLeft)
+        self.detail_login = PrimaryPushButton(FIF.PEOPLE, "Entrar para ver tudo")
+        self.detail_login.clicked.connect(lambda: self.authenticate(self._detail_ip))
+        self.detail_login.setVisible(False)
+        layout.addWidget(self.detail_login, 0, Qt.AlignmentFlag.AlignLeft)
+        grid = QGridLayout()
+        grid.setSpacing(16)
+        self._detail_values: list[tuple[BodyLabel, Any, bool]] = []
+        for index, (title, fields) in enumerate(DETAIL_GROUPS):
+            card, card_layout = self._card(title)
+            form = QGridLayout()
+            form.setVerticalSpacing(8)
+            form.setColumnStretch(1, 1)
+            for row, (label, reader, needs_login) in enumerate(fields):
+                form.addWidget(BodyLabel(label), row, 0)
+                value = BodyLabel(MISSING)
+                value.setTextFormat(Qt.TextFormat.PlainText)
+                value.setAlignment(Qt.AlignmentFlag.AlignRight)
+                value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                form.addWidget(value, row, 1)
+                self._detail_values.append((value, reader, needs_login))
+            card_layout.addLayout(form)
+            card_layout.addStretch()
+            grid.addWidget(card, index // 2, index % 2)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        layout.addLayout(grid)
+        layout.addStretch()
+
+    def _build_devices(self) -> None:
+        self.devices_page, layout = self._add_page(
+            "devicesPage", FIF.PEOPLE, "Aparelhos", "Aparelhos conectados"
+        )
+        self.devices_hint = BodyLabel()
+        self.devices_hint.setWordWrap(True)
+        layout.addWidget(self.devices_hint)
+        self.devices_search = SearchLineEdit()
+        self.devices_search.setPlaceholderText("Buscar por nome, IP ou MAC")
+        self.devices_search.setMaximumWidth(360)
+        self.devices_search.textChanged.connect(lambda _text: self._render_devices())
+        layout.addWidget(self.devices_search)
+        self.devices_table = _table(
+            ["Nome", "Endereço IP", "MAC", "Roteador", "Conexão", "Download", "Upload"]
+        )
+        layout.addWidget(self.devices_table, 1)
+
+    def _build_history(self) -> None:
+        self.history_page, layout = self._add_page(
+            "historyPage", FIF.HISTORY, "Histórico", "Histórico"
+        )
+        controls = QHBoxLayout()
+        self.metric_box = ComboBox()
+        for key, (title, _unit, _scale) in CHARTS.items():
+            self.metric_box.addItem(title, userData=key)
+        self.metric_box.setMinimumWidth(240)
+        self.metric_box.currentIndexChanged.connect(lambda _index: self._draw_history())
+        controls.addWidget(self.metric_box)
+        controls.addStretch()
+        self.window_tabs = SegmentedWidget()
+        for label, seconds in WINDOWS:
+            self.window_tabs.addItem(
+                str(seconds),
+                label,
+                onClick=lambda _checked=False, s=seconds: self._select_history_window(s),
+            )
+        self.window_tabs.setCurrentItem(str(self._history_window_seconds))
+        controls.addWidget(self.window_tabs)
+        layout.addLayout(controls)
+        self.history_hint = CaptionLabel("")
+        layout.addWidget(self.history_hint)
+        self.plot = pg.PlotWidget(
+            background=PLOT_BACKGROUND, axisItems={"bottom": pg.DateAxisItem()}
+        )
+        self.plot.addLegend(offset=(10, 10))
+        self.plot.showGrid(x=False, y=True, alpha=0.15)
+        self.plot.setMouseEnabled(x=False, y=False)
+        self.plot.hideButtons()
+        self.plot.setMenuEnabled(False)
+        layout.addWidget(self.plot, 1)
+
+    def _build_thermal(self) -> None:
+        self.thermal_page, layout = self._add_page(
+            "thermalPage", FIF.CALORIES, "Teste térmico", "Teste de ventilação"
+        )
+        intro = BodyLabel(
+            "Compare o roteador sem ventilador (teste A) e com ventilador (teste B). "
+            "O programa só observa: não gera carga nem muda nada no roteador."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        buttons = QHBoxLayout()
+        for icon, text, callback in (
+            (FIF.PLAY, "Iniciar A: sem ventilador", lambda: self.start_thermal_test("A")),
+            (FIF.PLAY, "Iniciar B: com ventilador", lambda: self.start_thermal_test("B")),
+            (FIF.PAUSE, "Parar", self.stop_thermal_test),
+            (FIF.PIE_SINGLE, "Comparar A e B", self.compare_thermal_tests),
+        ):
+            button = PushButton(icon, text)
+            button.clicked.connect(lambda _checked=False, action=callback: action())
+            buttons.addWidget(button)
+        buttons.addStretch()
+        layout.addLayout(buttons)
+        self.thermal_status = StrongBodyLabel("Nenhum teste em andamento")
+        layout.addWidget(self.thermal_status)
+        self.thermal_table = _table(["Roteador", "Medida", "A: média", "B: média", "Diferença"])
+        layout.addWidget(self.thermal_table, 1)
+
+    def _build_diagnostics(self) -> None:
+        self.diagnostics_page, layout = self._add_page(
+            "diagnosticsPage", FIF.DEVELOPER_TOOLS, "Diagnóstico", "Diagnóstico"
+        )
+        controls = QHBoxLayout()
+        for icon, text, callback in (
+            (FIF.WIFI, "Atualizar mesh", self.refresh_mesh),
+            (FIF.ACCEPT, "Testar leituras", self.test_read_only_endpoints),
+        ):
+            button = PushButton(icon, text)
+            button.clicked.connect(lambda _checked=False, action=callback: action())
+            controls.addWidget(button)
+        for fmt in ("json", "csv", "txt"):
+            button = PushButton(FIF.SAVE, f"Exportar {fmt.upper()}")
+            button.clicked.connect(lambda _checked=False, f=fmt: self.export(f))
+            controls.addWidget(button)
+        controls.addStretch()
+        self.manual_host_input = LineEdit()
+        self.manual_host_input.setPlaceholderText("IP do roteador")
+        self.manual_host_input.setFixedWidth(170)
+        self.manual_host_input.returnPressed.connect(self._startup_manual)
+        controls.addWidget(self.manual_host_input)
+        manual_button = PushButton(FIF.SEARCH, "Procurar neste IP")
+        manual_button.clicked.connect(self._startup_manual)
+        controls.addWidget(manual_button)
+        layout.addLayout(controls)
+
+        self.router_table = _table(
+            ["IP", "Função", "Modelo", "Firmware", "HTTP", "HTTPS", "SSH", "Telnet"]
+        )
+        layout.addWidget(self.router_table, 2)
+        self.network_table = _table(["Este computador", "Valor"])
+        layout.addWidget(self.network_table, 3)
+        layout.addWidget(CaptionLabel("Detalhes técnicos"))
+        self.diagnostics_text = PlainTextEdit()
+        self.diagnostics_text.setReadOnly(True)
+        layout.addWidget(self.diagnostics_text, 3)
+
+    def _build_settings(self) -> None:
+        self.settings_page, layout = self._add_page(
+            "settingsPage",
+            FIF.SETTING,
+            "Ajustes",
+            "Ajustes",
+            NavigationItemPosition.BOTTOM,
+            scroll=True,
+        )
+        login_card, login = self._card("Entrada automática")
+        self.auto_login_enabled = CheckBox("Entrar sozinho nos roteadores ao abrir o programa")
+        self.auto_login_enabled.setEnabled(self.credentials.available)
+        self.auto_login_enabled.setChecked(self._is_auto_login_enabled())
+        self.auto_login_enabled.stateChanged.connect(self._on_auto_login_toggled)
+        login.addWidget(self.auto_login_enabled)
+        note = CaptionLabel(
+            "As senhas ficam no Gerenciador de Credenciais do Windows, presas ao roteador em que "
+            "você entrou. Elas não vão para arquivos nem para outro aparelho com o mesmo IP."
+        )
+        note.setWordWrap(True)
+        login.addWidget(note)
+        forget = PushButton(FIF.DELETE, "Esquecer senhas salvas")
+        forget.setEnabled(self.credentials.available)
+        forget.clicked.connect(self._forget_saved_passwords)
+        login.addWidget(forget, 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(login_card)
+
+        alert_card, alerts = self._card("Avisos")
+        self.alerts_enabled = CheckBox("Avisar quando passar destes limites")
+        self.alerts_enabled.setChecked(self.settings.value("alerts/enabled", False, type=bool))
+        alerts.addWidget(self.alerts_enabled)
+        form = QFormLayout()
+        form.setHorizontalSpacing(24)
+        form.setVerticalSpacing(10)
+        self.alert_controls: dict[str, DoubleSpinBox] = {}
+        for key, label, minimum, maximum, default in ALERT_CONTROLS:
+            control = DoubleSpinBox()
+            control.setRange(minimum, maximum)
+            control.setDecimals(1)
+            control.setMinimumWidth(180)
+            control.setAccessibleName(label)
+            control.setValue(float(self.settings.value(f"alerts/{key}", default)))
+            self.alert_controls[key] = control
+            form.addRow(BodyLabel(label), control)
+        alerts.addLayout(form)
+        limits = CaptionLabel(
+            "Os limites são seus; não são limites oficiais do processador do roteador."
+        )
+        limits.setWordWrap(True)
+        alerts.addWidget(limits)
+        save = PrimaryPushButton(FIF.SAVE, "Salvar avisos")
+        save.clicked.connect(self._save_alert_settings)
+        alerts.addWidget(save, 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(alert_card)
+        layout.addWidget(
+            CaptionLabel("Este programa só lê dados. Ele nunca muda a configuração do roteador.")
+        )
+        layout.addStretch()
+
+    def _notify(self, level: str, title: str, text: str = "") -> None:
+        getattr(InfoBar, level)(
+            title,
+            text,
+            duration=8_000 if level in {"error", "warning"} else 4_000,
+            position=InfoBarPosition.TOP_RIGHT,
+            parent=self,
+        )
+
+    # ---- saved passwords ----------------------------------------------------
+
+    def _is_auto_login_enabled(self) -> bool:
+        return bool(self.settings.value("auth/auto_login", False, type=bool))
+
+    def _set_auto_login(self, enabled: bool) -> None:
+        self.auto_login_enabled.setChecked(enabled)
+        self.settings.setValue("auth/auto_login", enabled)
+        self.settings.sync()
+
+    def _on_auto_login_toggled(self) -> None:
+        self._set_auto_login(self.auto_login_enabled.isChecked())
+
+    def _forget_saved_passwords(self) -> None:
+        # A login still in flight must not save its password after this click.
+        self._pending_logins = {
+            ip: (password, False) for ip, (password, _remember) in self._pending_logins.items()
+        }
+        try:
+            removed = self.credentials.clear_all()
+        except OSError as exc:
+            self._notify("error", "As senhas não foram apagadas", str(exc))
+            return
+        self._auto_login_retry_at.clear()
+        self._set_auto_login(False)
+        self._notify("success", "Senhas esquecidas", f"{removed} apagada(s) do Windows.")
+
+    def _router(self, ip: str) -> dict[str, Any]:
+        for router in as_mapping(self.state).get("routers") or ():
+            data = as_mapping(router)
+            if router_ip(data) == ip:
+                return data
+        return {}
+
+    def _maybe_start_auto_login(self) -> None:
+        if (
+            self.busy
+            or self._login_open
+            or not self._is_auto_login_enabled()
+            or not self.credentials.available
+        ):
+            return
+        targets: list[tuple[str, str]] = []
+        now = time.monotonic()
+        for router in as_mapping(self.state).get("routers") or ():
+            data = as_mapping(router)
+            ip = router_ip(data)
+            if data.get("authenticated") or now < self._auto_login_retry_at.get(ip, 0.0):
+                continue
+            saved = self.credentials.get_password(ip, data.get("mac")) if ip else None
+            if saved:
+                self._auto_login_retry_at[ip] = now + 60.0
+                targets.append((ip, saved))
+        if not targets:
+            return
+        self._set_busy(True, "Entrando nos roteadores com a senha salva…")
+
+        async def run_auto_login() -> dict[str, str]:
+            failures: dict[str, str] = {}
+            for ip, password in targets:
+                try:
+                    await self.service.reauthenticate(ip, password)
+                except Exception as exc:  # noqa: BLE001 - isolate auth failure per router
+                    failures[ip] = type(exc).__name__
+            return failures
+
+        self.bridge.submit("auto_login", run_auto_login)
+
+    # ---- operations -----------------------------------------------------------
+
+    def _run_or_queue(self, label: str, callback: Callable[[], None]) -> None:
+        if self.busy:
+            self._queued_actions[label] = callback
+            self.statusBar().showMessage(f"{label}: começa em instantes…")
+            return
+        callback()
+
+    def _drain_queued_action(self) -> None:
+        if self.busy or not self._queued_actions:
+            return
+        label = next(iter(self._queued_actions))
+        callback = self._queued_actions.pop(label)
+        # Re-enter the queue check: another action may start before the timer fires.
+        QTimer.singleShot(0, lambda: self._run_or_queue(label, callback))
+
+    def startup(self, manual_hosts: tuple[str, ...] = ()) -> None:
+        if self.busy:
+            self._run_or_queue("Nova busca", lambda: self.startup(manual_hosts))
+            return
+        self._set_busy(True, "Procurando roteadores na rede…")
+        self.bridge.submit("startup", lambda: self.service.startup(manual_hosts=manual_hosts))
+
+    def _startup_manual(self) -> None:
+        ip = self._validated_private_ip(self.manual_host_input.text())
+        if ip is None:
+            self._notify("warning", "IP inválido", "Use um endereço da sua rede, como 192.168.31.1.")
+            return
+        self.startup((ip,))
+
+    def refresh(self) -> None:
+        if self.busy:
+            return
+        # No status text: a message every 5 seconds would only flicker.
+        self._set_busy(True, "")
+        self.bridge.submit("refresh", lambda: self.service.refresh(passwords=None))
+
+    def refresh_mesh(self) -> None:
+        if self.busy:
+            self._run_or_queue("Atualizar mesh", self.refresh_mesh)
+            return
+        self._set_busy(True, "Atualizando o mapa do mesh…")
+        self.bridge.submit(
+            "refresh_mesh", getattr(self.service, "refresh_mesh", self.service.refresh)
+        )
+
+    def test_read_only_endpoints(self) -> None:
+        if self.busy:
+            self._run_or_queue("Testar leituras", self.test_read_only_endpoints)
+            return
+        self._set_busy(True, "Testando as leituras permitidas…")
+        self.bridge.submit("test_endpoints", self.service.test_read_only_endpoints)
+
+    def _set_busy(self, busy: bool, message: str) -> None:
+        self.busy = busy
+        if message:
+            self.statusBar().showMessage(message)
+        show = busy and bool(message)
+        if show != self.loading_bar.isVisibleTo(self.loading_bar.parentWidget()):
+            self.loading_bar.setVisible(show)
+            if show:
+                self.loading_bar.start()
+            else:
+                self.loading_bar.stop()
+
+    def _show_partial(self, state: Any) -> None:
+        """Routers appear as soon as they are identified, before ports and latency."""
+        self.state = state
+        self._render_overview()
+        self._render_details()
+        self.statusBar().showMessage("Roteadores encontrados. Lendo os detalhes…")
+
+    def _operation_complete(self, operation: str, result: Any) -> None:
+        if operation == "ssh_fingerprint":
+            self._confirm_ssh(str(result))
+            return
+        operation = operation.partition(" ")[0]
+        self._set_busy(False, "")
+        if operation == "test_endpoints":
+            self.diagnostics_text.setPlainText(
+                json.dumps(result, default=str, indent=2, ensure_ascii=False)
+            )
+            self.statusBar().showMessage("Teste de leitura concluído")
+        elif operation == "auto_login":
+            self._auto_login_complete(dict(result or {}))
+        elif operation == "authenticate":
+            self._login_complete(str(result))
+        elif result is not None:
+            self.state = result
+            self._render_state()
+        if operation == "ssh_collect":
+            self.pending_ssh_ip = None
+            self._notify("success", "Leitura por SSH concluída")
+        if operation in {"auto_login", "authenticate"}:
+            QTimer.singleShot(0, self.refresh)
+        if operation == "startup":
+            self.refresh_timer.start()
+        user_action_waiting = bool(self._queued_actions)
+        self._drain_queued_action()
+        if operation in {"startup", "refresh"} and not user_action_waiting:
+            self._maybe_start_auto_login()
+
+    def _confirm_ssh(self, fingerprint: str) -> None:
+        ip = self.pending_ssh_ip
+        answer = QMessageBox.question(
+            self,
+            "Conferir o roteador",
+            f"Roteador: {ip}\nImpressão digital: {fingerprint}\n\n"
+            "Confiar nesta impressão digital só desta vez?",
+        )
+        username = password = ""
+        accepted = answer == QMessageBox.StandardButton.Yes
+        if accepted:
+            username, accepted = QInputDialog.getText(
+                self, "Leitura por SSH", f"Usuário SSH de {ip}:", text="root"
+            )
+        if accepted and username:
+            password, accepted = QInputDialog.getText(
+                self,
+                "Leitura por SSH",
+                f"Senha SSH de {ip} (não será salva):",
+                QLineEdit.EchoMode.Password,
+            )
+        if not (ip and accepted and username and password):
+            self.pending_ssh_ip = None
+            self._set_busy(False, "Leitura por SSH cancelada")
+            self._drain_queued_action()
+            return
+        self._set_busy(True, f"Lendo dados de {ip} por SSH…")
+        self.bridge.submit(
+            "ssh_collect", lambda: self.service.collect_ssh(ip, username, password, fingerprint)
+        )
+
+    def _record_failure(self, operation: str, message: str) -> None:
+        entry = f"{datetime.now(UTC).isoformat()} {operation}: {message}"
+        self._recent_failures = [*self._recent_failures[-19:], entry]
+        self.diagnostics_text.appendPlainText(entry)
+
+    def _auto_login_complete(self, failures: dict[str, str]) -> None:
+        for ip, reason in failures.items():
+            self._auto_login_retry_at[ip] = math.inf
+            self._record_failure("auto_login", f"{ip}: {reason}")
+            name = router_name(self._router(ip))
+            if reason == "AuthenticationRejected":
+                # Retrying a refused password on every launch can lock the router.
+                self.credentials.delete_password(ip)
+                text = f"{name} ({ip}) recusou a senha salva, e ela foi apagada. Entre de novo."
+            else:
+                text = f"{name} ({ip}) não respondeu à entrada automática. Use o botão Entrar."
+            self._notify("warning", "Entrada automática falhou", text)
+
+    def _login_complete(self, ip: str) -> None:
+        password, remember = self._pending_logins.pop(ip, ("", False))
+        self._auto_login_retry_at.pop(ip, None)
+        data = self._router(ip)
+        self._notify("success", f"Conectado a {router_name(data)}")
+        if not remember:
+            self.credentials.delete_password(ip)
+        elif self.credentials.set_password(ip, data.get("mac"), password):
+            self._set_auto_login(True)
+        else:
+            self._notify("warning", "Senha não salva", "O Windows não guardou a senha deste roteador.")
+
+    def _operation_failed(self, operation: str, message: str) -> None:
+        operation, _, ip = operation.partition(" ")
+        self._pending_logins.pop(ip, None)
+        if operation in {"ssh_fingerprint", "ssh_collect"}:
+            self.pending_ssh_ip = None
+        self._record_failure(operation, f"{ip} {message}".strip())
+        title = f"{OPERATIONS.get(operation, operation)} falhou"
+        self._set_busy(False, title)
+        if message.startswith("AuthenticationRejected"):
+            self._notify("error", "Senha recusada", f"{ip} não aceitou a senha. Tente de novo.")
+        elif operation != "refresh":
+            self._notify("error", title, message)
+        if operation == "startup":
+            self.empty_card.setVisible(not self.cards)
+            self.refresh_timer.start()
+        self._drain_queued_action()
+
+    # ---- rendering --------------------------------------------------------------
+
+    def _render_state(self) -> None:
+        state = as_mapping(self.state)
+        network = as_mapping(state.get("network"))
+        routers = list(state.get("routers") or ())
+        self._render_overview()
+        self._render_details()
+        self._render_devices()
+        self._render_diagnostics(network, routers, state.get("diagnostics"))
+        for router in routers:
+            self._record_history(router)
+        self._record_internet_history(network)
+        self._draw_history()
+        self.empty_card.setVisible(not routers)
+        updated = state.get("updated_at")
+        moment = updated if isinstance(updated, datetime) else datetime.now(UTC)
+        self.statusBar().showMessage(f"Atualizado às {moment.astimezone():%H:%M:%S}")
+        self._evaluate_alerts(routers)
+        if self.active_test:
+            session, label = self.active_test
+            self.experiments.add_state(session, label, self.state)
+            self._thermal_samples += 1
+            self.thermal_status.setText(
+                f"Teste {label} em andamento: {self._thermal_samples} leitura(s)"
+            )
+
+    def _render_overview(self) -> None:
+        state = as_mapping(self.state)
+        network = as_mapping(state.get("network"))
+        routers = [as_mapping(router) for router in state.get("routers") or ()]
+        gateway = str(network.get("gateway") or "")
+        internet = nested(network, "internet_metrics.available")
+        ping = measure(nested(network, "internet_metrics.ping_ms"), "ms", 0)
+        self.internet_tile.set(
+            "Conectada" if internet is True else "Sem conexão" if internet is False else "Verificando",
+            f"Latência de {ping}" if ping else "",
+        )
+        main = next((r for r in routers if router_role(r) == "MAIN"), None) or next(
+            (r for r in routers if router_ip(r) == gateway), {}
+        )
+        down = format_rate(nested(main, "metrics.wan_rx_bps"))
+        up = format_rate(nested(main, "metrics.wan_tx_bps"))
+        self.traffic_tile.set(
+            down or MISSING,
+            f"Upload de {up}" if up else "Entre no roteador principal para ver"
+            if main and not main.get("authenticated")
+            else "",
+        )
+        clients = client_rows(routers)
+        counted = number(nested(main, "metrics.online_clients"))
+        self.devices_tile.set(
+            str(len(clients)) if clients else decimal(counted, 0) if counted is not None else MISSING,
+            "Lista completa em Aparelhos" if clients else "",
+        )
+        online = sum(bool(router.get("online")) for router in routers)
+        nodes = sum(router_role(router) == "NODE" for router in routers)
+        self.routers_tile.set(
+            f"{online} de {len(routers)} no ar" if routers else MISSING,
+            f"1 principal e {nodes} {'nó' if nodes == 1 else 'nós'} mesh" if nodes else "",
+        )
+        self.mesh_map.set_state(internet, routers, gateway)
+        self._render_cards(routers)
+
+    def _render_cards(self, routers: list[dict[str, Any]]) -> None:
+        order = sorted(routers, key=lambda r: (router_role(r) != "MAIN", router_ip(r)))
+        ips = [router_ip(router) for router in order]
+        if ips != list(self.cards):
+            clear_layout(self.cards_layout)
+            self.cards = {}
+            for index, router in enumerate(order):
+                card = RouterCard(router)
+                card.open_web.connect(self.open_web)
+                card.open_ssh.connect(self.open_ssh)
+                card.collect_ssh.connect(self.start_ssh_collection)
+                card.open_telnet.connect(self.open_telnet)
+                card.raw_api.connect(self.show_raw)
+                card.authenticate.connect(self.authenticate)
+                card.details.connect(self.show_details)
+                self.cards[router_ip(router)] = card
+                self.cards_layout.addWidget(card, index // 2, index % 2)
+        else:
+            for ip, router in zip(ips, order, strict=True):
+                self.cards[ip].update_router(router)
+
+    def show_details(self, ip: str) -> None:
+        self._detail_ip = ip
+        self._render_details()
+        self.switchTo(self.details_page)
+
+    def _render_details(self) -> None:
+        routers = {ip: self._router(ip) for ip in self.cards}
+        if self._detail_ip not in routers:
+            self._detail_ip = next(iter(routers), "")
+        if list(self.detail_tabs.items) != list(routers):
+            self.detail_tabs.clear()
+            for ip, data in routers.items():
+                self.detail_tabs.addItem(
+                    ip,
+                    f"{router_name(data)} · {ip}",
+                    onClick=lambda _checked=False, target=ip: self.show_details(target),
+                )
+        if self._detail_ip:
+            self.detail_tabs.setCurrentItem(self._detail_ip)
+        data = routers.get(self._detail_ip, {})
+        self.detail_login.setVisible(bool(data) and not data.get("authenticated"))
+        for label, reader, needs_login in self._detail_values:
+            text, known = field_text(data, reader, needs_login) if data else (MISSING, False)
+            label.setText(text)
+            shade = QColor("#ffffff" if known else "#8f8f8f")
+            label.setTextColor(shade, shade)
+
+    def _render_devices(self) -> None:
+        routers = list(as_mapping(self.state).get("routers") or ())
+        everything = client_rows(routers)
+        query = self.devices_search.text().strip().casefold()
+        shown = [
+            row
+            for row in everything
+            if not query
+            or any(query in row[key].casefold() for key in ("name", "ip", "mac", "router"))
+        ]
+        if everything:
+            hint = f"{len(shown)} de {len(everything)} aparelhos" if query else (
+                f"{len(everything)} aparelhos no ar"
+            )
+        elif any(as_mapping(router).get("authenticated") for router in routers):
+            hint = "O roteador ainda não informou a lista de aparelhos."
+        else:
+            hint = "Entre no roteador principal, na página Início, para ver a lista de aparelhos."
+        self.devices_hint.setText(hint)
+        _fill(
+            self.devices_table,
+            [
+                (
+                    row["name"],
+                    row["ip"],
+                    row["mac"],
+                    row["router"],
+                    row["connection"],
+                    format_rate(row["down"]) or MISSING,
+                    format_rate(row["up"]) or MISSING,
+                )
+                for row in shown
+            ],
+        )
+
+    def _render_diagnostics(
+        self, network: dict[str, Any], routers: list[Any], diagnostics: Any
+    ) -> None:
+        _fill(
+            self.network_table,
+            [
+                ("Adaptador de rede", display(network.get("adapter_name"))),
+                ("Endereço IP", display(network.get("ipv4"))),
+                ("Sub-rede", display(network.get("subnet"))),
+                ("Roteador padrão", display(network.get("gateway"))),
+                ("Servidores DNS", ", ".join(network.get("dns") or ()) or MISSING),
+                ("Aparelhos vistos na rede", str(len(network.get("neighbors") or ()))),
+                ("Teste de internet", display(network.get("internet_probe_host"))),
+            ],
+        )
+        rows = []
+        for router in routers:
+            data = as_mapping(router)
+            rows.append(
+                (
+                    router_ip(data),
+                    ROLE_TEXT[router_role(data)],
+                    display(nested(data, "identity.model", "model", "identity.hardware")),
+                    display(nested(data, "identity.firmware", "firmware")),
+                    *(PORT_TEXT.get(port_state(data, port), MISSING) for port in (80, 443, 22, 23)),
+                )
+            )
+        _fill(self.router_table, rows)
+        text = json.dumps(
+            {
+                "messages": diagnostics or (),
+                "recent_failures": self._recent_failures,
+                "service": getattr(self.service, "diagnostic_details", dict)(),
+            },
+            default=str,
+            indent=2,
+            ensure_ascii=False,
+        )
+        if text != self.diagnostics_text.toPlainText():
+            position = self.diagnostics_text.verticalScrollBar().value()
+            self.diagnostics_text.setPlainText(text)
+            self.diagnostics_text.verticalScrollBar().setValue(position)
+
+    def _evaluate_alerts(self, routers: list[Any]) -> None:
+        limits = (
+            {key: control.value() for key, control in self.alert_controls.items()}
+            if self.alerts_enabled.isChecked()
+            else None
+        )
+        messages = alert_messages(routers, limits)
+        self.alert_text.setText("\n".join(messages))
+        self.alert_card.setVisible(bool(messages))
+
+    def _save_alert_settings(self) -> None:
+        warning = self.alert_controls["temperature_warning"].value()
+        if warning > self.alert_controls["temperature_critical"].value():
+            self.alert_controls["temperature_critical"].setValue(warning)
+        self.settings.setValue("alerts/enabled", self.alerts_enabled.isChecked())
+        for key, control in self.alert_controls.items():
+            self.settings.setValue(f"alerts/{key}", control.value())
+        self.settings.sync()
+        self._evaluate_alerts(list(as_mapping(self.state).get("routers") or ()))
+        self._notify("success", "Avisos salvos")
+
+    # ---- history ------------------------------------------------------------------
 
     def _preload_persisted_history(self) -> None:
         loader = getattr(self.service, "history_rows", None)
@@ -201,734 +1100,93 @@ class MainWindow(FluentWindow):
             return
         try:
             rows = loader(hours=24)
-        except Exception:  # noqa: BLE001 - best-effort initial history restore
+        except Exception:
+            logger.exception("Could not load persisted history")
             return
-        if rows:
-            self._load_persisted_history(rows)
-            self.history_loaded = True
-            self._draw_history(self._history_window_seconds)
-
-    def statusBar(self) -> StatusLine:
-        return self.status_line
-
-    @staticmethod
-    def _page(name: str, page: QWidget) -> QWidget:
-        page.setObjectName(name)
-        layout = page.layout()
-        if layout is not None:
-            layout.setContentsMargins(36, 28, 36, 28)
-            layout.setSpacing(16)
-        return page
-
-    def _summary_tile(self, title: str, value: str) -> tuple[CardWidget, StrongBodyLabel]:
-        tile = CardWidget()
-        layout = QVBoxLayout(tile)
-        layout.setContentsMargins(18, 12, 18, 12)
-        layout.addWidget(CaptionLabel(title))
-        label = StrongBodyLabel(value)
-        layout.addWidget(label)
-        return tile, label
-
-    def _build_ui(self) -> None:
-        dashboard = QWidget()
-        layout = QVBoxLayout(dashboard)
-        layout.addWidget(TitleLabel("Mesh overview"))
-        self.status_line = StatusLine("Starting read-only discovery…")
-        layout.addWidget(self.status_line)
-
-        tiles = QHBoxLayout()
-        tiles.setSpacing(12)
-        self.internet_label = StrongBodyLabel()
-        self.mesh_label = StrongBodyLabel()
-        self.main_label = StrongBodyLabel()
-        self.nodes_label = StrongBodyLabel()
-        self.updated_label = StrongBodyLabel()
-        for name, initial in (
-            ("internet_label", "Internet: CHECKING"),
-            ("mesh_label", "Mesh: DISCOVERING"),
-            ("main_label", "Main Router: N/A"),
-            ("nodes_label", "Nodes: 0"),
-            ("updated_label", "Last Update: N/A"),
-        ):
-            caption, value = initial.split(": ", 1)
-            tile, label = self._summary_tile(caption, value)
-            # Keep "<caption>: <value>" text so render code and tests stay unchanged.
-            label.setText(initial)
-            setattr(self, name, label)
-            tiles.addWidget(tile)
-        layout.addLayout(tiles)
-
-        self.dashboard_layout = QHBoxLayout()
-        self.dashboard_layout.setSpacing(16)
-        dashboard_content = QWidget()
-        dashboard_content.setObjectName("dashboardContent")
-        dashboard_content.setStyleSheet("#dashboardContent { background: transparent; }")
-        dashboard_content.setLayout(self.dashboard_layout)
-        self.dashboard_scroll = ScrollArea()
-        self.dashboard_scroll.setWidgetResizable(True)
-        self.dashboard_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-        self.dashboard_scroll.setWidget(dashboard_content)
-        layout.addWidget(self.dashboard_scroll, 1)
-
-        self.addSubInterface(self._page("dashboardPage", dashboard), FIF.HOME, "Dashboard")
-        self.history_tab = self._page("historyPage", self._build_history_tab())
-        self.addSubInterface(self.history_tab, FIF.HISTORY, "History")
-        self.diagnostics_tab = self._page("diagnosticsPage", self._build_diagnostics_tab())
-        self.addSubInterface(self.diagnostics_tab, FIF.DEVELOPER_TOOLS, "Diagnostics")
-        self.thermal_tab = self._page("thermalPage", self._build_thermal_tab())
-        self.addSubInterface(self.thermal_tab, FIF.CALORIES, "Thermal A/B")
-        self.settings_tab = self._page("settingsPage", self._build_settings_tab())
-        self.addSubInterface(
-            self.settings_tab, FIF.SETTING, "Settings", NavigationItemPosition.BOTTOM
-        )
-
-    def _build_history_tab(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        self.plot = pg.PlotWidget(background=PLOT_BACKGROUND)
-        self.plot.addLegend()
-        self.plot.showGrid(x=True, y=True, alpha=0.2)
-        self.plot.setLabel("bottom", "Time", units="s")
-        layout.addWidget(self.plot)
-        intervals = QHBoxLayout()
-        for label, seconds in (
-            ("5 min", 300),
-            ("30 min", 1800),
-            ("1 h", 3600),
-            ("6 h", 21600),
-            ("24 h", 86400),
-        ):
-            button = PushButton(label)
-            button.clicked.connect(
-                lambda _checked=False, s=seconds: self._select_history_window(s)
-            )
-            intervals.addWidget(button)
-        intervals.addStretch()
-        layout.addLayout(intervals)
-        return page
-
-    def _build_diagnostics_tab(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        controls = QHBoxLayout()
-        for label, callback in (
-            ("RESCAN NETWORK", self.startup),
-            ("REFRESH MESH", self.refresh_mesh),
-            ("REAUTHENTICATE", self._reauthenticate_selected),
-            ("TEST ALL READ-ONLY ENDPOINTS", self.test_read_only_endpoints),
-        ):
-            button = PushButton(label)
-            button.clicked.connect(lambda _checked=False, action=callback: action())
-            controls.addWidget(button)
-        controls.addStretch()
-        for label, fmt in (("Export JSON", "json"), ("Export CSV", "csv"), ("Export TXT", "txt")):
-            button = PushButton(label)
-            button.clicked.connect(lambda _checked=False, f=fmt: self.export(f))
-            controls.addWidget(button)
-        layout.addLayout(controls)
-
-        manual = QHBoxLayout()
-        self.manual_host_input = LineEdit()
-        self.manual_host_input.setPlaceholderText("Manual private IPv4 fallback (optional)")
-        manual.addWidget(self.manual_host_input)
-        manual_button = PushButton("RESCAN WITH MANUAL IP")
-        manual_button.clicked.connect(self._startup_manual)
-        manual.addWidget(manual_button)
-        layout.addLayout(manual)
-
-        splitter = QSplitter()
-        self.network_table = TableWidget()
-        self.network_table.setColumnCount(2)
-        self.network_table.setHorizontalHeaderLabels(["Network field", "Value"])
-        self.network_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.router_table = TableWidget()
-        self.router_table.setColumnCount(8)
-        self.router_table.setHorizontalHeaderLabels(
-            ["IP", "Role", "Model", "Firmware", "HTTP", "HTTPS", "SSH", "Telnet"]
-        )
-        self.router_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        splitter.addWidget(self.network_table)
-        splitter.addWidget(self.router_table)
-        splitter.setSizes([400, 800])
-        layout.addWidget(splitter)
-        self.diagnostics_text = PlainTextEdit()
-        self.diagnostics_text.setReadOnly(True)
-        layout.addWidget(self.diagnostics_text)
-        return page
-
-    def _build_thermal_tab(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        warning = BodyLabel(
-            "Passive observation only. This feature never generates router load or changes settings."
-        )
-        warning.setWordWrap(True)
-        layout.addWidget(warning)
-        buttons = QHBoxLayout()
-        for label, code in (
-            ("START TEST A — PASSIVE COOLING", "A"),
-            ("START TEST B — FAN COOLING", "B"),
-        ):
-            button = PushButton(label)
-            button.clicked.connect(
-                lambda _checked=False, value=code: self.start_thermal_test(value)
-            )
-            buttons.addWidget(button)
-        stop = PushButton("STOP TEST")
-        stop.clicked.connect(self.stop_thermal_test)
-        buttons.addWidget(stop)
-        compare = PushButton("COMPARE A/B")
-        compare.clicked.connect(self.compare_thermal_tests)
-        buttons.addWidget(compare)
-        layout.addLayout(buttons)
-        self.thermal_output = PlainTextEdit()
-        self.thermal_output.setReadOnly(True)
-        layout.addWidget(self.thermal_output)
-        return page
-
-    def _build_settings_tab(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        explanation = BodyLabel(
-            "Alert thresholds are user-defined and disabled by default. Enabling a temperature "
-            "threshold does not claim it is a chipset limit and cannot by itself confirm throttling."
-        )
-        explanation.setWordWrap(True)
-        layout.addWidget(explanation)
-        self.alerts_enabled = CheckBox("Enable user-defined threshold alerts")
-        self.alerts_enabled.setChecked(self.settings.value("alerts/enabled", False, type=bool))
-        layout.addWidget(self.alerts_enabled)
-
-        form = QFormLayout()
-        self.alert_controls: dict[str, DoubleSpinBox] = {}
-        definitions = (
-            ("temperature_warning", "Temperature warning (°C)", 0.0, 150.0, 75.0),
-            ("temperature_critical", "Temperature critical (°C)", 0.0, 150.0, 90.0),
-            ("cpu_load", "CPU load warning (%)", 0.0, 100.0, 90.0),
-            ("ram_usage", "RAM warning (%)", 0.0, 100.0, 90.0),
-            ("packet_loss", "Packet loss warning (%)", 0.0, 100.0, 2.0),
-            ("mesh_rssi", "Mesh RSSI warning below (dBm)", -120.0, 0.0, -70.0),
-        )
-        for key, label, minimum, maximum, default in definitions:
-            control = DoubleSpinBox()
-            control.setRange(minimum, maximum)
-            control.setDecimals(1)
-            control.setValue(float(self.settings.value(f"alerts/{key}", default)))
-            self.alert_controls[key] = control
-            form.addRow(label, control)
-        layout.addLayout(form)
-        save = PushButton("SAVE ALERT SETTINGS")
-        save.clicked.connect(self._save_alert_settings)
-        layout.addWidget(save)
-
-        layout.addSpacing(12)
-        auth_title = StrongBodyLabel("Router auto-login")
-        layout.addWidget(auth_title)
-        self.auto_login_enabled = CheckBox(
-            "Enable auto-login on startup (Windows Credential Manager)"
-        )
-        self.auto_login_enabled.setChecked(self._is_auto_login_enabled())
-        self.auto_login_enabled.setEnabled(self.credentials.available)
-        self.auto_login_enabled.stateChanged.connect(self._on_auto_login_toggled)
-        layout.addWidget(self.auto_login_enabled)
-        auth_note = CaptionLabel(
-            "When enabled, saved router passwords are encrypted in Windows Credential Manager "
-            "and never stored in project files, SQLite, exports, or logs."
-        )
-        auth_note.setWordWrap(True)
-        layout.addWidget(auth_note)
-        forget = PushButton("FORGET SAVED PASSWORDS")
-        forget.setEnabled(self.credentials.available)
-        forget.clicked.connect(self._forget_saved_passwords)
-        layout.addWidget(forget)
-
-        layout.addStretch()
-        return page
-
-    def _is_auto_login_enabled(self) -> bool:
-        settings = getattr(self, "settings", None)
-        if settings is None:
-            return False
-        return bool(settings.value("auth/auto_login", False, type=bool))
-
-    def _on_auto_login_toggled(self) -> None:
-        enabled = self.auto_login_enabled.isChecked()
-        self.settings.setValue("auth/auto_login", enabled)
-        self.settings.sync()
-        self.statusBar().showMessage(
-            "Auto-login enabled" if enabled else "Auto-login disabled"
-        )
-
-    def _forget_saved_passwords(self) -> None:
-        if self._pending_login is not None:
-            # A login still in flight must not save its password after this click.
-            self._pending_login = (*self._pending_login[:2], False)
-        try:
-            removed = self.credentials.clear_all()
-        except OSError as exc:
-            self.statusBar().showMessage(f"Could not clear saved passwords: {exc}")
-            return
-        self._auto_login_retry_at.clear()
-        self._auto_login_failed_ips.clear()
-        self.auto_login_enabled.setChecked(False)
-        self.settings.setValue("auth/auto_login", False)
-        self.settings.sync()
-        self.statusBar().showMessage(f"Cleared {removed} saved router password(s)")
-
-    def _run_or_queue(self, label: str, callback: Callable[[], None]) -> None:
-        if self.busy:
-            if hasattr(self, "_queued_action"):
-                self._queued_action = (label, callback)
-                self.statusBar().showMessage(f"Busy — queued {label} to run next…")
-            return
-        callback()
-
-    def _drain_queued_action(self) -> None:
-        if not hasattr(self, "_queued_action"):
-            return
-        if self.busy or self._queued_action is None:
-            return
-        _label, callback = self._queued_action
-        self._queued_action = None
-        QTimer.singleShot(0, callback)
-
-    def startup(self, manual_hosts: tuple[str, ...] = ()) -> None:
-        if self.busy:
-            MainWindow._run_or_queue(self, "network rescan", lambda: self.startup(manual_hosts))
-            return
-        self._set_busy(True, "Discovering local network and Xiaomi routers…")
-        self.bridge.submit("startup", lambda: self.service.startup(manual_hosts=manual_hosts))
-
-    def _startup_manual(self) -> None:
-        value = self.manual_host_input.text().strip()
-        try:
-            address = ipaddress.ip_address(value)
-        except ValueError:
-            QMessageBox.warning(self, "Invalid address", "Enter a valid private IPv4 address.")
-            return
-        if not isinstance(address, ipaddress.IPv4Address) or not address.is_private:
-            QMessageBox.warning(
-                self, "Invalid address", "Manual fallback must be a private IPv4 address."
-            )
-            return
-        self.startup((str(address),))
-
-    def refresh(self) -> None:
-        if self.busy:
-            return
-        self._set_busy(True, "Refreshing read-only collectors…")
-        self.bridge.submit("refresh", lambda: self.service.refresh(passwords=None))
-
-    def refresh_mesh(self) -> None:
-        if self.busy:
-            MainWindow._run_or_queue(self, "mesh refresh", self.refresh_mesh)
-            return
-        self._set_busy(True, "Refreshing Mesh topology…")
-        operation = getattr(self.service, "refresh_mesh", self.service.refresh)
-        self.bridge.submit("refresh_mesh", operation)
-
-    def test_read_only_endpoints(self) -> None:
-        if self.busy:
-            MainWindow._run_or_queue(self, "endpoint test", self.test_read_only_endpoints)
-            return
-        self._set_busy(True, "Testing audited read-only endpoint allowlist…")
-        self.bridge.submit("test_endpoints", self.service.test_read_only_endpoints)
-
-    def _set_busy(self, busy: bool, message: str) -> None:
-        self.busy = busy
-        self.statusBar().showMessage(message)
-
-    def _operation_complete(self, operation: str, result: Any) -> None:
-        if operation == "ssh_fingerprint":
-            # Keep refresh/rescan locked while the modal trust and credential
-            # prompts are active; nested Qt event loops can otherwise fire the timer.
-            self._set_busy(True, "SSH host key received; awaiting confirmation…")
-            ip = self.pending_ssh_ip
-            fingerprint = str(result)
-            if not ip:
-                self._set_busy(False, "SSH collection cancelled")
-                return
-            answer = QMessageBox.question(
-                self,
-                "Verify SSH host key",
-                f"Router: {ip}\nFingerprint: {fingerprint}\n\nTrust this fingerprint for this session?",
-            )
-            if answer != QMessageBox.StandardButton.Yes:
-                self.pending_ssh_ip = None
-                self._set_busy(False, "SSH collection cancelled")
-                return
-            username, accepted = QInputDialog.getText(
-                self, "SSH collection", f"SSH username for {ip}:", text="root"
-            )
-            if not accepted or not username:
-                self.pending_ssh_ip = None
-                self._set_busy(False, "SSH collection cancelled")
-                return
-            password, accepted = QInputDialog.getText(
-                self,
-                "SSH collection",
-                f"SSH password for {ip}:\nStored in memory only.",
-                QLineEdit.EchoMode.Password,
-            )
-            if not accepted or not password:
-                self.pending_ssh_ip = None
-                self._set_busy(False, "SSH collection cancelled")
-                return
-            self._set_busy(True, f"Collecting read-only SSH telemetry from {ip}…")
-            self.bridge.submit(
-                "ssh_collect",
-                lambda: self.service.collect_ssh(ip, username, password, fingerprint),
-            )
-            return
-        self._set_busy(False, f"{operation.capitalize()} completed")
-        if operation == "test_endpoints":
-            self.diagnostics_text.setPlainText(json.dumps(result, default=str, indent=2))
-            self._drain_queued_action()
-            return
-        if operation == "auto_login":
-            failures = dict(result or {}) if isinstance(result, dict) else {}
-            self._auto_login_failed_ips |= set(failures)
-            for failed_ip, reason in failures.items():
-                self._auto_login_retry_at[failed_ip] = math.inf
-                if reason == "AuthenticationRejected":
-                    # Retrying a refused password on every launch can lock the router.
-                    self.credentials.delete_password(failed_ip)
-            if failures:
-                summary = ", ".join(f"{ip} ({why})" for ip, why in sorted(failures.items()))
-                entry = f"{datetime.now(UTC).isoformat()} auto_login: failed for {summary}"
-                self._recent_failures = [*self._recent_failures[-19:], entry]
-                self.diagnostics_text.appendPlainText(entry)
-                self.statusBar().showMessage(
-                    f"Auto-login failed for {summary} — click Login to try again"
-                )
-            else:
-                self.statusBar().showMessage("Auto-login completed")
-            QTimer.singleShot(0, self.refresh)
-            self._drain_queued_action()
-            return
-        if operation == "authenticate":
-            pending = getattr(self, "_pending_login", None)
-            if hasattr(self, "_pending_login"):
-                self._pending_login = None
-            if pending is not None:
-                auth_ip, auth_password, remember = pending
-                self._auto_login_retry_at.pop(auth_ip, None)
-                self._auto_login_failed_ips.discard(auth_ip)
-                if not remember:
-                    self.credentials.delete_password(auth_ip)
-                elif self.credentials.set_password(
-                    auth_ip, self._router_mac(auth_ip), auth_password
-                ):
-                    self.auto_login_enabled.setChecked(True)
-                    self.settings.setValue("auth/auto_login", True)
-                    self.settings.sync()
-                else:
-                    self.statusBar().showMessage(
-                        f"Logged in to {auth_ip}, but Windows did not save the password"
-                    )
-        if result is not None:
-            self.state = result
-            self._render_state()
-        if (
-            operation == "refresh"
-            and getattr(self, "_auto_login_failed_ips", None)
-            and self.statusBar().currentMessage() == "Refresh completed"
-        ):
-            summary = ", ".join(sorted(self._auto_login_failed_ips))
-            self.statusBar().showMessage(
-                f"Auto-login failed for {summary} — click Login to try again"
-            )
-        if operation == "ssh_collect":
-            self.pending_ssh_ip = None
-        if operation == "startup" and not self.history_loaded:
-            rows = getattr(self.service, "history_rows", lambda **_kwargs: [])(hours=24)
-            self._load_persisted_history(rows)
-            self.history_loaded = True
-            self._draw_history(self._history_window_seconds)
-        if operation == "authenticate" and result is None:
-            QTimer.singleShot(0, self.refresh)
-        if operation == "startup" and not self.refresh_timer.isActive():
-            self.refresh_timer.start()
-        user_action_waiting = getattr(self, "_queued_action", None) is not None
-        self._drain_queued_action()
-        if operation in {"startup", "refresh"} and not user_action_waiting:
-            self._maybe_start_auto_login()
-
-    def _router_mac(self, ip: str) -> str | None:
-        for router in as_mapping(self.state).get("routers") or ():
-            data = as_mapping(router)
-            if nested(data, "identity.ip", "ip") == ip:
-                return nested(data, "mac", "identity.mac")
-        return None
-
-    def _maybe_start_auto_login(self) -> None:
-        if (
-            self.busy
-            or not self._is_auto_login_enabled()
-            or not self.credentials.available
-            or self.state is None
-        ):
-            return
-        targets: list[tuple[str, str]] = []
-        now = time.monotonic()
-        for router in as_mapping(self.state).get("routers") or ():
-            data = as_mapping(router)
-            ip = str(nested(data, "identity.ip", "ip") or "")
-            if not ip or bool(data.get("authenticated")) or now < self._auto_login_retry_at.get(ip, 0.0):
-                continue
-            saved = self.credentials.get_password(ip, self._router_mac(ip))
-            if saved:
-                self._auto_login_retry_at[ip] = now + 60.0
-                targets.append((ip, saved))
-        if not targets:
-            return
-        self._set_busy(True, f"Auto-logging in to {len(targets)} router(s)…")
-
-        async def run_auto_login() -> dict[str, str]:
-            failures: dict[str, str] = {}
-            for router_ip, router_password in targets:
-                try:
-                    await self.service.reauthenticate(router_ip, router_password)
-                except Exception as exc:  # noqa: BLE001 - isolate auth failure per router
-                    failures[router_ip] = type(exc).__name__
-            return failures
-
-        self.bridge.submit("auto_login", run_auto_login)
-
-    def _operation_failed(self, operation: str, message: str) -> None:
-        if operation == "authenticate" and hasattr(self, "_pending_login"):
-            self._pending_login = None
-        self._set_busy(False, f"{operation.capitalize()} failed: {message}")
-        if operation in {"ssh_fingerprint", "ssh_collect"}:
-            self.pending_ssh_ip = None
-        entry = f"{datetime.now(UTC).isoformat()} {operation}: {message}"
-        self._recent_failures = [*self._recent_failures[-19:], entry]
-        self.diagnostics_text.appendPlainText(entry)
-        if operation == "startup" and not self.refresh_timer.isActive():
-            self.refresh_timer.start()
-        self._drain_queued_action()
-
-    def _render_state(self) -> None:
-        state = as_mapping(self.state)
-        network = as_mapping(state.get("network"))
-        routers = list(state.get("routers") or ())
-        updated = state.get("updated_at") or datetime.now(UTC)
-        updated_text = (
-            updated.astimezone().strftime("%Y-%m-%d %H:%M:%S")
-            if isinstance(updated, datetime)
-            else str(updated)
-        )
-
-        main = next(
-            (r for r in routers if "MAIN" in str(nested(as_mapping(r), "role")).upper()), None
-        )
-        nodes = [r for r in routers if "NODE" in str(nested(as_mapping(r), "role")).upper()]
-        internet = nested(
-            network, "internet_metrics.available", "internet_available", "internet"
-        )
-        self.internet_label.setText(
-            f"Internet: {'ONLINE' if internet is True else 'OFFLINE' if internet is False else 'N/A'}"
-        )
-        explicit_roles = [
-            str(nested(as_mapping(router), "role")).upper() for router in routers
-        ]
-        mesh_confirmed = any("MAIN" in role or "NODE" in role for role in explicit_roles)
-        if mesh_confirmed:
-            mesh_text = "CONFIRMED"
-        elif len(routers) > 1:
-            mesh_text = f"UNCONFIRMED ({len(routers)} Xiaomi routers)"
-        else:
-            mesh_text = "UNKNOWN"
-        self.mesh_label.setText(f"Mesh: {mesh_text}")
-        self.main_label.setText(
-            f"Main Router: {display(nested(as_mapping(main), 'identity.model', 'model', 'identity.ip', 'ip'))}"
-        )
-        self.nodes_label.setText(f"Nodes: {len(nodes)}")
-        self.updated_label.setText(f"Last Update: {updated_text}")
-
-        while self.dashboard_layout.count():
-            item = self.dashboard_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        if not routers:
-            self.dashboard_layout.addWidget(
-                BodyLabel("No Xiaomi routers identified yet. See Diagnostics.")
-            )
-        for router in routers:
-            card = RouterCard(router)
-            card.open_web.connect(self.open_web)
-            card.open_ssh.connect(self.open_ssh)
-            card.collect_ssh.connect(self.start_ssh_collection)
-            card.open_telnet.connect(self.open_telnet)
-            card.raw_api.connect(self.show_raw)
-            card.authenticate.connect(self.authenticate)
-            self.dashboard_layout.addWidget(card, 0, Qt.AlignmentFlag.AlignTop)
-            self._record_history(router)
-        self.dashboard_layout.addStretch()
-        self._render_diagnostics(network, routers, state.get("diagnostics"))
-        self._record_internet_history(network)
-        self._draw_history(self._history_window_seconds)
-        self._evaluate_alerts(routers)
-        if self.active_test:
-            session, label = self.active_test
-            samples = self.experiments.add_state(session, label, self.state)
-            self.thermal_output.appendPlainText(
-                f"Recorded {samples} router sample(s) for Test {label}."
-            )
-
-    def _render_diagnostics(
-        self, network: dict[str, Any], routers: list[Any], diagnostics: Any
-    ) -> None:
-        rows = [(key, value) for key, value in network.items()]
-        self.network_table.setRowCount(len(rows))
-        for row, (key, value) in enumerate(rows):
-            self.network_table.setItem(row, 0, QTableWidgetItem(str(key)))
-            self.network_table.setItem(row, 1, QTableWidgetItem(display(value)))
-
-        self.router_table.setRowCount(len(routers))
-        for row, router in enumerate(routers):
-            data = as_mapping(router)
-            ports = as_mapping(data.get("ports"))
-            values = (
-                nested(data, "identity.ip", "ip"),
-                nested(data, "role"),
-                nested(data, "identity.model", "model", "identity.hardware"),
-                nested(data, "identity.firmware", "firmware"),
-                ports.get(80, ports.get("80")),
-                ports.get(443, ports.get("443")),
-                ports.get(22, ports.get("22")),
-                ports.get(23, ports.get("23")),
-            )
-            for column, value in enumerate(values):
-                self.router_table.setItem(row, column, QTableWidgetItem(display(value)))
-        details = getattr(self.service, "diagnostic_details", dict)()
-        self.diagnostics_text.setPlainText(
-            json.dumps(
-                {
-                    "messages": diagnostics or (),
-                    "recent_failures": self._recent_failures,
-                    "service": details,
-                },
-                default=str,
-                indent=2,
-            )
-        )
-
-    def _record_history(self, router: Any) -> None:
-        data = as_mapping(router)
-        ip = str(nested(data, "identity.ip", "ip") or "unknown")
-        now = datetime.now(UTC).timestamp()
-        for metric, paths in HISTORY_METRICS.items():
-            if metric == "cpu_load":
-                value = canonical_cpu_load_percent(data)
-            elif metric == "ram_usage":
-                value = canonical_ram_usage_percent(data)
-            else:
-                value = nested(data, *paths)
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                self._append_history(f"{ip} {metric}", now, float(value))
-
-    def _record_internet_history(self, network: dict[str, Any]) -> None:
-        metrics = as_mapping(network.get("internet_metrics"))
-        now = datetime.now(UTC).timestamp()
-        for name in ("ping_ms", "packet_loss_percent", "jitter_ms", "http_response_ms"):
-            value = metrics.get(name)
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                self._append_history(f"Internet {name}", now, float(value))
-
-    def _load_persisted_history(self, rows: list[dict[str, Any]]) -> None:
         for row in rows:
             try:
                 timestamp = datetime.fromisoformat(str(row["observed_at"])).timestamp()
             except (KeyError, TypeError, ValueError):
                 continue
-            ip = str(row.get("router_ip") or "unknown")
-            data = {"metrics": as_mapping(row.get("metrics"))}
-            for metric, paths in HISTORY_METRICS.items():
-                if metric == "cpu_load":
-                    value = canonical_cpu_load_percent(data)
-                elif metric == "ram_usage":
-                    value = canonical_ram_usage_percent(data)
-                else:
-                    value = nested(data, *paths)
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    self._append_history(f"{ip} {metric}", timestamp, float(value))
+            ip = str(row.get("router_ip") or "")
+            for metric, value in _history_values({"metrics": as_mapping(row.get("metrics"))}).items():
+                self.history.setdefault(f"{ip} {metric}", []).append((timestamp, value))
+        for samples in self.history.values():
+            samples.sort()
+        self._draw_history()
 
-    def _select_history_window(self, seconds: int) -> None:
-        self._history_window_seconds = max(60, int(seconds))
-        self._draw_history(self._history_window_seconds)
+    def _record_history(self, router: Any) -> None:
+        data = as_mapping(router)
+        now = datetime.now(UTC).timestamp()
+        for metric, value in _history_values(data).items():
+            self._append_history(f"{router_ip(data)} {metric}", now, value)
+
+    def _record_internet_history(self, network: dict[str, Any]) -> None:
+        now = datetime.now(UTC).timestamp()
+        for metric in ("ping", "loss"):
+            data = {"metrics": as_mapping(network.get("internet_metrics"))}
+            value = number(nested(data, *HISTORY_METRICS[metric]))
+            if value is not None:
+                self._append_history(f"{INTERNET} {metric}", now, value)
 
     def _append_history(self, name: str, timestamp: float, value: float) -> None:
         series = self.history.setdefault(name, [])
-        sample = (timestamp, value)
-        if sample not in series:
-            series.append(sample)
-        cutoff = datetime.now(UTC).timestamp() - 86_400
-        self.history[name] = sorted(item for item in series if item[0] >= cutoff)
+        series.append((timestamp, value))
+        cutoff = timestamp - HISTORY_SECONDS
+        expired = 0
+        while series[expired][0] < cutoff:
+            expired += 1
+        del series[:expired]
 
-    def _draw_history(self, seconds: int) -> None:
+    def _select_history_window(self, seconds: int) -> None:
+        self._history_window_seconds = seconds
+        self.window_tabs.setCurrentItem(str(seconds))
+        self._draw_history()
+
+    def _draw_history(self) -> None:
+        metric = self.metric_box.currentData() or "ping"
+        title, unit, scale = CHARTS[metric]
         self.plot.clear()
+        self.plot.setLabel("left", f"{title} ({unit})")
+        self.plot.getAxis("left").enableAutoSIPrefix(False)
         now = datetime.now(UTC).timestamp()
-        for name, samples in self.history.items():
-            visible = [
-                (timestamp, value) for timestamp, value in samples if timestamp >= now - seconds
-            ]
-            if visible:
-                self.plot.plot(
-                    [timestamp - now for timestamp, _value in visible],
-                    [value for _timestamp, value in visible],
-                    pen=pg.intColor(abs(hash(name)) % 16),
-                    name=name,
-                )
-
-    def _save_alert_settings(self) -> None:
-        warning_temp = self.alert_controls["temperature_warning"].value()
-        critical_temp = self.alert_controls["temperature_critical"].value()
-        if warning_temp > critical_temp:
-            self.alert_controls["temperature_critical"].setValue(warning_temp)
-        self.settings.setValue("alerts/enabled", self.alerts_enabled.isChecked())
-        for key, control in self.alert_controls.items():
-            self.settings.setValue(f"alerts/{key}", control.value())
-        self.settings.sync()
-        self.statusBar().showMessage("Alert settings saved")
-
-    def _evaluate_alerts(self, routers: list[Any]) -> None:
-        alerts: list[str] = []
-        for router in routers:
-            data = as_mapping(router)
-            ip = str(nested(data, "identity.ip", "ip") or "unknown")
-            if data.get("online") is False:
-                alerts.append(f"{ip}: offline")
-            raw_thermal = nested(data, "thermal.status", "thermal_status")
-            thermal = str(getattr(raw_thermal, "value", raw_thermal) or "")
-            if "THROTTLING" in thermal.upper():
-                alerts.append(f"{ip}: {thermal}")
-            if not self.alerts_enabled.isChecked():
-                continue
-            metrics = as_mapping(data.get("metrics"))
-            temp_val = metrics.get("temperature_c")
-            crit_threshold = self.alert_controls["temperature_critical"].value()
-            warn_threshold = self.alert_controls["temperature_warning"].value()
-            if isinstance(temp_val, (int, float)) and not isinstance(temp_val, bool):
-                if temp_val >= crit_threshold:
-                    alerts.append(f"{ip}: temperature_critical={temp_val:.1f} (threshold {crit_threshold:.1f})")
-                elif temp_val >= warn_threshold:
-                    alerts.append(f"{ip}: temperature_warning={temp_val:.1f} (threshold {warn_threshold:.1f})")
-            candidates = (
-                ("cpu_load", canonical_cpu_load_percent(data), ">="),
-                ("ram_usage", canonical_ram_usage_percent(data), ">="),
-                ("packet_loss", metrics.get("packet_loss_percent"), ">="),
-                ("mesh_rssi", metrics.get("mesh_rssi", metrics.get("rssi")), "<="),
-            )
-            for key, value, operation in candidates:
-                if not isinstance(value, (int, float)) or isinstance(value, bool):
+        start = now - self._history_window_seconds
+        self.plot.setXRange(start, now, padding=0)
+        drawn = 0
+        suffix = f" {metric}"
+        for index, name in enumerate(sorted(n for n in self.history if n.endswith(suffix))):
+            xs: list[float] = []
+            ys: list[float] = []
+            for timestamp, value in self.history[name]:
+                if timestamp < start:
                     continue
-                threshold = self.alert_controls[key].value()
-                triggered = value >= threshold if operation == ">=" else value <= threshold
-                if triggered:
-                    alerts.append(f"{ip}: {key}={value:.1f} (threshold {threshold:.1f})")
-        if alerts:
-            self.statusBar().showMessage(" | ".join(alerts[:4]))
+                if xs and timestamp - xs[-1] > 60:
+                    # The program was closed: show a gap, not an invented line.
+                    xs.append(timestamp)
+                    ys.append(math.nan)
+                xs.append(timestamp)
+                ys.append(value * scale)
+            if not xs:
+                continue
+            owner = name.removesuffix(suffix)
+            data = self._router(owner)
+            self.plot.plot(
+                xs,
+                ys,
+                pen=pg.mkPen(SERIES_COLORS[index % len(SERIES_COLORS)], width=2),
+                connect="finite",
+                name=f"{router_name(data)} ({owner})" if data else owner,
+            )
+            drawn += 1
+        needs_login = metric not in {"ping", "loss", "rssi", "mesh_link"}
+        self.history_hint.setText(
+            ""
+            if drawn
+            else "Sem dados neste período."
+            + (" Entre no roteador para registrar esta medida." if needs_login else "")
+        )
+
+    # ---- router actions -------------------------------------------------------------
 
     @staticmethod
     def _validated_private_ip(ip: str) -> str | None:
@@ -941,202 +1199,151 @@ class MainWindow(FluentWindow):
         return str(addr)
 
     def _router_web_scheme(self, ip: str) -> str:
-        routers = as_mapping(self.state).get("routers") or ()
-        for router in routers:
-            data = as_mapping(router)
-            if nested(data, "identity.ip", "ip") == ip:
-                ports = as_mapping(data.get("ports"))
-                p80 = str(getattr(ports.get(80, ports.get("80")), "value", ports.get(80, ""))).upper()
-                p443 = str(getattr(ports.get(443, ports.get("443")), "value", ports.get(443, ""))).upper()
-                if p80 != "OPEN" and p443 == "OPEN":
-                    return "https"
-        return "http"
+        data = self._router(ip)
+        only_https = port_state(data, 80) != "OPEN" and port_state(data, 443) == "OPEN"
+        return "https" if only_https else "http"
 
     def open_web(self, ip: str) -> None:
-        safe_ip = self._validated_private_ip(ip)
-        if not safe_ip:
-            QMessageBox.warning(self, "Invalid router address", "Router IP must be a private IPv4 address.")
-            return
-        scheme = self._router_web_scheme(safe_ip)
-        webbrowser.open(f"{scheme}://{safe_ip}")
+        if safe_ip := self._validated_private_ip(ip):
+            webbrowser.open(f"{self._router_web_scheme(safe_ip)}://{safe_ip}")
 
     def open_ssh(self, ip: str) -> None:
-        safe_ip = self._validated_private_ip(ip)
-        if not safe_ip:
-            QMessageBox.warning(self, "Invalid router address", "Router IP must be a private IPv4 address.")
-            return
-        self._open_terminal(["ssh", f"root@{safe_ip}"])
+        if safe_ip := self._validated_private_ip(ip):
+            self._open_terminal(["ssh", f"root@{safe_ip}"])
 
     def start_ssh_collection(self, ip: str) -> None:
         safe_ip = self._validated_private_ip(ip)
         if not safe_ip:
             return
         if self.busy:
-            MainWindow._run_or_queue(
-                self, f"SSH collection ({safe_ip})", lambda: self.start_ssh_collection(safe_ip)
-            )
+            self._run_or_queue("Leitura por SSH", lambda: self.start_ssh_collection(safe_ip))
             return
         self.pending_ssh_ip = safe_ip
-        self._set_busy(True, f"Reading SSH host fingerprint from {safe_ip}…")
+        self._set_busy(True, f"Conferindo a identidade SSH de {safe_ip}…")
         self.bridge.submit("ssh_fingerprint", lambda: self.service.ssh_fingerprint(safe_ip))
 
     def open_telnet(self, ip: str) -> None:
         safe_ip = self._validated_private_ip(ip)
         if not safe_ip:
-            QMessageBox.warning(self, "Invalid router address", "Router IP must be a private IPv4 address.")
             return
         if shutil.which("telnet") is None:
-            QMessageBox.warning(
-                self,
-                "Telnet client unavailable",
-                "The Windows Telnet client ('telnet') is not installed on this system.",
-            )
+            self._notify("warning", "Telnet indisponível", "O cliente Telnet do Windows não está instalado.")
             return
         self._open_terminal(["telnet", safe_ip])
 
-    @staticmethod
-    def _open_terminal(command: list[str]) -> None:
+    def _open_terminal(self, command: list[str]) -> None:
         wt_path = shutil.which("wt.exe")
         if wt_path:
             args = [wt_path, "new-tab", *command]
         else:
-            cmd_path = shutil.which("cmd.exe") or "cmd.exe"
-            args = [cmd_path, "/k", *command]
+            args = [shutil.which("cmd.exe") or "cmd.exe", "/k", *command]
         try:
             subprocess.Popen(args, close_fds=True)
         except OSError as exc:
-            QMessageBox.warning(None, "Terminal unavailable", str(exc))
+            self._notify("error", "O terminal não abriu", str(exc))
 
     def show_raw(self, ip: str) -> None:
-        state = as_mapping(self.state)
-        routers = state.get("routers") or ()
-        data = next(
-            (
-                as_mapping(router)
-                for router in routers
-                if nested(as_mapping(router), "identity.ip", "ip") == ip
-            ),
-            {},
-        )
-        dialog = QMessageBox(self)
-        dialog.setWindowTitle(f"Read-only data — {ip}")
-        dialog.setText("Discovered, sanitized router data")
-        dialog.setDetailedText(json.dumps(sanitize(data), default=str, indent=2))
-        dialog.exec()
+        text = json.dumps(sanitize(self._router(ip)), default=str, indent=2, ensure_ascii=False)
+        TextDialog(f"Dados brutos de {ip}", text, self).exec()
 
     def _prompt_router_password(self, ip: str) -> tuple[str, bool, bool]:
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Router authentication")
-        dialog.setMinimumWidth(380)
-        layout = QVBoxLayout(dialog)
-        layout.addWidget(BodyLabel(f"Administrative password for {ip}:"))
-        password_input = QLineEdit(dialog)
-        password_input.setEchoMode(QLineEdit.EchoMode.Password)
-        password_input.setPlaceholderText("Router admin password")
-        layout.addWidget(password_input)
-
-        creds = getattr(self, "credentials", None)
-        creds_available = bool(creds and creds.available)
-        remember_checkbox = CheckBox("Save password for auto-login (Windows Credential Manager)")
-        remember_checkbox.setEnabled(creds_available)
-        remember_checkbox.setChecked(creds_available and MainWindow._is_auto_login_enabled(self))
-        layout.addWidget(remember_checkbox)
-
-        note = CaptionLabel(
-            "If unchecked, the password stays in memory only. If checked, it is encrypted in Windows Credential Manager."
+        dialog = LoginDialog(
+            router_name(self._router(ip)),
+            ip,
+            can_remember=self.credentials.available,
+            remember=self._is_auto_login_enabled(),
+            parent=self,
         )
-        note.setWordWrap(True)
-        layout.addWidget(note)
-
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
-            dialog,
-        )
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        password_input.setFocus()
-
-        accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        return password_input.text(), remember_checkbox.isChecked(), accepted
+        accepted = bool(dialog.exec())
+        result = dialog.password.text(), dialog.remember.isChecked(), accepted
+        dialog.deleteLater()
+        return result
 
     def authenticate(self, ip: str) -> None:
-        if self.busy:
-            MainWindow._run_or_queue(self, f"login ({ip})", lambda: self.authenticate(ip))
+        """Ask right away, even mid-refresh; only the request itself waits its turn."""
+        if self._login_open or not ip:
             return
-        # Modal dialog runs a nested event loop, so lock refresh/rescan before
-        # opening it rather than only after the user submits credentials.
-        self._set_busy(True, f"Awaiting authentication for {ip}…")
+        self._login_open = True
         try:
             password, remember, accepted = self._prompt_router_password(ip)
-        except BaseException:
-            self._set_busy(False, "Authentication cancelled")
-            MainWindow._drain_queued_action(self)
-            raise
-        if accepted and password:
-            if hasattr(self, "_pending_login"):
-                self._pending_login = (ip, password, remember)
-            self._set_busy(True, f"Authenticating {ip}…")
-            self.bridge.submit("authenticate", lambda: self.service.reauthenticate(ip, password))
-        else:
-            self._set_busy(False, "Authentication cancelled")
-            MainWindow._drain_queued_action(self)
-
-    def _reauthenticate_selected(self) -> None:
-        row = self.router_table.currentRow()
-        if row < 0 or not self.router_table.item(row, 0):
-            QMessageBox.information(self, "Select router", "Select a router row first.")
+        finally:
+            self._login_open = False
+        if not accepted or not password:
             return
-        self.authenticate(self.router_table.item(row, 0).text())
+        self._pending_logins[ip] = (password, remember)
+        self._run_or_queue(f"Entrar em {ip}", lambda: self._submit_login(ip))
+
+    def _submit_login(self, ip: str) -> None:
+        password, _remember = self._pending_logins[ip]
+        self._set_busy(True, f"Entrando em {ip}…")
+
+        async def login() -> str:
+            await self.service.reauthenticate(ip, password)
+            return ip
+
+        self.bridge.submit(f"authenticate {ip}", login)
+
+    # ---- export and thermal test --------------------------------------------------------
 
     def export(self, fmt: str) -> None:
-        filters = {
-            "json": "JSON files (*.json)",
-            "csv": "CSV files (*.csv)",
-            "txt": "Text files (*.txt)",
-        }
-        suggested = export_dir() / f"diagnostic-{datetime.now(UTC):%Y%m%d-%H%M%S}.{fmt}"
+        suggested = export_dir() / f"diagnostico-{datetime.now().astimezone():%Y%m%d-%H%M%S}.{fmt}"
         selected, _filter = QFileDialog.getSaveFileName(
-            self,
-            "Export sanitized diagnostics",
-            str(suggested),
-            filters.get(fmt.lower(), "All files (*)"),
+            self, "Exportar diagnóstico", str(suggested), f"{fmt.upper()} (*.{fmt})"
         )
-        if selected:
-            try:
-                self.service.export(Path(selected), format=fmt)
-                self.statusBar().showMessage(f"Exported {selected}")
-            except Exception as exc:  # noqa: BLE001 - UI error boundary
-                QMessageBox.warning(self, "Export failed", str(exc))
+        if not selected:
+            return
+        try:
+            self.service.export(Path(selected), format=fmt)
+        except Exception as exc:  # noqa: BLE001 - UI error boundary
+            self._notify("error", "A exportação falhou", str(exc))
+        else:
+            self._notify("success", "Diagnóstico exportado", selected)
+
+    _thermal_samples = 0
 
     def start_thermal_test(self, label: str) -> None:
         self.active_test = (f"{label}-{uuid.uuid4()}", label)
-        self.thermal_output.appendPlainText(
-            f"Test {label} started at {datetime.now(UTC).isoformat()}; passive samples will be recorded."
-        )
+        self._thermal_samples = 0
+        self.thermal_status.setText(f"Teste {label} em andamento: aguardando a primeira leitura")
 
     def stop_thermal_test(self) -> None:
         if self.active_test:
-            session, label = self.active_test
-            self.thermal_output.appendPlainText(f"Test {label} stopped. Session: {session}")
+            self.thermal_status.setText(
+                f"Teste {self.active_test[1]} parado com {self._thermal_samples} leitura(s)"
+            )
             self.active_test = None
 
     def compare_thermal_tests(self) -> None:
         # Use the most recent A and B sessions recorded in the local SQLite table.
-        connection = self.experiments._connection
         sessions = dict(
-            connection.execute(
+            self.experiments._connection.execute(
                 "SELECT label,session FROM thermal_test_samples WHERE id IN "
                 "(SELECT MAX(id) FROM thermal_test_samples GROUP BY label)"
             ).fetchall()
         )
         if "A" not in sessions or "B" not in sessions:
-            QMessageBox.information(
-                self, "More data required", "Record both Test A and Test B first."
-            )
+            self._notify("info", "Faltam dados", "Grave o teste A e o teste B antes de comparar.")
             return
         comparison = self.experiments.compare(sessions["A"], sessions["B"])
-        self.thermal_output.setPlainText(json.dumps(comparison, indent=2, default=str))
+        rows = []
+        for ip in sorted({*comparison["test_a"], *comparison["test_b"]}):
+            for metric, title in THERMAL_METRICS.items():
+                a, b = (
+                    number(nested(comparison[test].get(ip) or {}, f"{metric}.average"))
+                    for test in ("test_a", "test_b")
+                )
+                if a is None and b is None:
+                    continue
+                rows.append(
+                    (
+                        ip,
+                        title,
+                        MISSING if a is None else decimal(a),
+                        MISSING if b is None else decimal(b),
+                        MISSING if a is None or b is None else decimal(b - a),
+                    )
+                )
+        _fill(self.thermal_table, rows)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self.refresh_timer.stop()

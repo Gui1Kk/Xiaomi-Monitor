@@ -16,7 +16,6 @@ from collectors.external import (
     parse_ping_output,
     validate_probe_host,
 )
-from discovery.network import _windows_details
 from discovery.ports import probe_port
 from discovery.routers import _is_xiaomi_info, classify_router
 from miwifi.auth import (
@@ -42,8 +41,9 @@ from thermal.analyzer import analyze_thermal
 from xiaomi_mesh_monitor.app.logging_setup import SensitiveDataFilter, configure_logging
 from xiaomi_mesh_monitor.app.paths import resource_path
 from xiaomi_mesh_monitor.app.thermal_experiments import ThermalExperimentStore
+from xiaomi_mesh_monitor.ui.formatting import display
 from xiaomi_mesh_monitor.ui.main_window import MainWindow
-from xiaomi_mesh_monitor.ui.widgets import RouterCard, display
+from xiaomi_mesh_monitor.ui.widgets import RouterCard
 
 
 def _run(coro):
@@ -68,8 +68,8 @@ def test_strenum_rendering_and_confirmed_throttling_alert(qtbot, tmp_path) -> No
     card = RouterCard(snapshot)
     qtbot.addWidget(card)
     card_texts = [lbl.text() for lbl in card.findChildren(QLabel)]
-    assert any("1100 MHz" in txt for txt in card_texts)
-    assert any("92.00 %" in txt for txt in card_texts)
+    assert any("95 %" in txt for txt in card_texts)
+    assert any("92 %" in txt for txt in card_texts)
 
     class FakeSvc:
         def __init__(self) -> None:
@@ -92,9 +92,9 @@ def test_strenum_rendering_and_confirmed_throttling_alert(qtbot, tmp_path) -> No
     qtbot.addWidget(win)
     win.state = win.service.state
     win._render_state()
-    assert "THERMAL THROTTLING CONFIRMED" in win.statusBar().currentMessage()
-    assert win.router_table.item(0, 1).text() == "MAIN"
-    assert win.router_table.item(0, 4).text() == "OPEN"
+    assert "redução de desempenho por calor confirmada" in win.alert_text.text()
+    assert win.router_table.item(0, 1).text() == "Principal"
+    assert win.router_table.item(0, 4).text() == "Aberta"
     win.close()
 
 
@@ -260,27 +260,6 @@ def test_external_ping_kills_process_on_timeout_and_ignores_non_ttl_lines(monkey
     assert killed and waited
 
 
-def test_windows_details_prefers_private_lan_route_and_str_state() -> None:
-    payload = {
-        "Config": [
-            {"Alias": "Radmin VPN", "IPv4": "26.0.0.10", "Prefix": 8, "Gateway": "26.0.0.1", "DNS": []},
-            {"Alias": "Ethernet 2", "IPv4": "192.168.31.100", "Prefix": 24, "Gateway": "192.168.31.1", "DNS": ["1.1.1.1"]},
-        ],
-        "Routes": [
-            {"DestinationPrefix": "0.0.0.0/0", "NextHop": "26.0.0.1", "InterfaceAlias": "Radmin VPN", "RouteMetric": 1, "InterfaceMetric": 1},
-            {"DestinationPrefix": "0.0.0.0/0", "NextHop": "192.168.31.1", "InterfaceAlias": "Ethernet 2", "RouteMetric": 25, "InterfaceMetric": 256},
-        ],
-        "Neighbors": [{"IPAddress": "192.168.31.1", "LinkLayerAddress": "aa-bb-cc-dd-ee-01", "State": "Reachable", "InterfaceAlias": "Ethernet 2"}],
-    }
-    import json
-
-    def runner(_cmd, _timeout):
-        return subprocess.CompletedProcess(["powershell"], 0, stdout=json.dumps(payload), stderr="")
-
-    details = _windows_details(runner, 2.0)
-    assert details["config"]["Alias"] == "Ethernet 2"
-
-
 def test_thermal_analyzer_negated_log_network_signal_and_possible_without_cpufreq() -> None:
     negated = analyze_thermal({"thermal_log": "thermal throttling disabled"})
     assert negated.status is ThermalStatus.UNKNOWN
@@ -346,7 +325,7 @@ def test_is_xiaomi_info_rejects_nonzero_code_and_main_window_queues_actions(qtbo
     win.busy = True
     monkeypatch.setattr(win, "_prompt_router_password", lambda _ip: ("pw", False, True))
     win.authenticate("192.168.31.1")
-    assert win._queued_action is not None
+    assert list(win._queued_actions) == ["Entrar em 192.168.31.1"]
     win._operation_complete("refresh", win.service.state)
     qtbot.waitUntil(lambda: "192.168.31.1" in win.service.auth_calls, timeout=3_000)
     win.close()

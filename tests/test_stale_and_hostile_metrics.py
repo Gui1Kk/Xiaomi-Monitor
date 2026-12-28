@@ -29,7 +29,7 @@ def service(tmp_path, monkeypatch):
         scheme="http",
     )
 
-    async def external(_host):
+    async def external(_host, **_kwargs):
         return {"available": True, "ping_ms": 1.0}
 
     monkeypatch.setattr(svc._external, "collect", external)

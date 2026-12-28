@@ -393,3 +393,38 @@ def client_rows(routers: list[Any]) -> list[dict[str, Any]]:
                 "up": number(statistics.get("upspeed", address.get("upspeed"))),
             }
     return sorted(rows.values(), key=lambda row: row["name"].casefold())
+
+
+def alert_messages(routers: list[Any], limits: Mapping[str, float] | None) -> list[str]:
+    """Plain-language problems. ``limits`` is ``None`` while user thresholds are off."""
+    messages: list[str] = []
+    for router in routers:
+        data = as_mapping(router)
+        name = f"{router_name(data)} ({router_ip(data)})"
+        if data.get("online") is False:
+            messages.append(f"{name} está fora do ar.")
+        if "THROTTLING" in plain(nested(data, "thermal.status", "thermal_status")).upper():
+            messages.append(f"{name}: {thermal_text(data).lower()}.")
+        if limits is None:
+            continue
+        temperature = number(nested(data, "metrics.temperature_c", "metrics.temperature"))
+        if temperature is not None and temperature >= limits["temperature_critical"]:
+            messages.append(f"{name}: temperatura crítica, {decimal(temperature)} °C.")
+        elif temperature is not None and temperature >= limits["temperature_warning"]:
+            messages.append(f"{name}: temperatura alta, {decimal(temperature)} °C.")
+        for key, label, value, unit in (
+            ("cpu_load", "processador em", canonical_cpu_load_percent(data), "%"),
+            ("ram_usage", "memória em", canonical_ram_usage_percent(data), "%"),
+            (
+                "packet_loss",
+                "perda de pacotes de",
+                number(nested(data, "metrics.packet_loss_percent", "metrics.packet_loss")),
+                "%",
+            ),
+        ):
+            if value is not None and value >= limits[key]:
+                messages.append(f"{name}: {label} {decimal(value)} {unit}.")
+        rssi = number(nested(data, "metrics.mesh_rssi", "metrics.rssi"))
+        if rssi is not None and rssi <= limits["mesh_rssi"]:
+            messages.append(f"{name}: sinal do mesh fraco, {decimal(rssi)} dBm.")
+    return messages

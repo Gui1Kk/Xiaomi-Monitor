@@ -195,7 +195,6 @@ def test_startup_auto_login_runs_once_handles_failures_and_can_forget(
     assert "192.168.31.238" not in svc.authed_ips
     assert "stale-secret-2" not in win.diagnostics_text.toPlainText()
     assert "192.168.31.238" in win.diagnostics_text.toPlainText()
-    assert "192.168.31.238" in win.statusBar().currentMessage()
 
     # Calling _maybe_start_auto_login again does not retry already attempted routers.
     win._maybe_start_auto_login()

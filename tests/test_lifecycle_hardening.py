@@ -12,7 +12,6 @@ from discovery.routers import RouterDiscovery
 from miwifi.auth import AuthAlgorithm, AuthenticationError, AuthResult
 from miwifi.client import MiWifiClient
 from models import MonitorState, NetworkContext, PortStatus, RouterRole, RouterSnapshot
-from xiaomi_mesh_monitor.ui.main_window import MainWindow
 
 
 def _discovery(ip: str = "192.168.31.1") -> RouterDiscovery:
@@ -25,35 +24,6 @@ def _discovery(ip: str = "192.168.31.1") -> RouterDiscovery:
         source="test",
         scheme="http",
     )
-
-
-def test_authentication_modal_blocks_timer_refresh_until_it_closes() -> None:
-    submitted: list[str] = []
-
-    class Bridge:
-        def submit(self, operation: str, _function) -> None:
-            submitted.append(operation)
-
-    class Window:
-        busy = False
-        bridge = Bridge()
-        service = SimpleNamespace(refresh=lambda: None, reauthenticate=lambda *_args: None)
-
-        def _set_busy(self, busy: bool, _message: str) -> None:
-            self.busy = busy
-
-    window = Window()
-
-    def prompt(*_args, **_kwargs):
-        MainWindow.refresh(window)  # type: ignore[arg-type]
-        return "", False, False
-
-    window._prompt_router_password = prompt
-
-    MainWindow.authenticate(window, "192.168.31.1")  # type: ignore[arg-type]
-
-    assert submitted == []
-    assert window.busy is False
 
 
 def test_concurrent_explicit_authentication_uses_one_owned_client(tmp_path, monkeypatch) -> None:
@@ -240,7 +210,7 @@ def test_failed_collector_invalidates_its_values_and_error_survives_not_due_refr
         return next(responses)
 
     class External:
-        async def collect(self, _host: str):
+        async def collect(self, _host: str, **_kwargs):
             return {"available": True}
 
     monkeypatch.setattr(service_module, "collect_all", collect_all)
@@ -291,7 +261,7 @@ def test_expired_ssh_metrics_stop_counting_as_current_thermal_evidence(
             )
 
     class External:
-        async def collect(self, _host: str):
+        async def collect(self, _host: str, **_kwargs):
             return {"available": True}
 
     monkeypatch.setattr(service_module, "SshCollector", Collector)

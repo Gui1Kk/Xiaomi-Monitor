@@ -37,5 +37,5 @@ def main() -> int:
         return application.exec()
     except Exception as exc:
         logger.exception("Application startup failed")
-        QMessageBox.critical(None, "Xiaomi Mesh Monitor", f"Application could not start:\n{exc}")
+        QMessageBox.critical(None, "Xiaomi Mesh Monitor", f"O programa não conseguiu abrir:\n{exc}")
         return 1

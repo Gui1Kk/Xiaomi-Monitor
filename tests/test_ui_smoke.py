@@ -81,12 +81,12 @@ def test_main_window_starts_and_renders_unavailable_as_na(qtbot, tmp_path):
 
     qtbot.waitUntil(lambda: window.state is not None, timeout=3_000)
 
-    assert window.main_label.text() == "Main Router: BE3600"
-    assert window.internet_label.text() == "Internet: ONLINE"
+    assert window.cards["192.168.31.1"].title.text() == "BE3600"
+    assert window.internet_tile.value.text() == "Conectada"
     assert window.router_table.rowCount() == 1
     assert "192.168.31.1 ping" in window.history
     assert "192.168.31.1 ram_usage" in window.history
-    assert "completed" in window.statusBar().currentMessage().lower()
+    assert window.statusBar().currentMessage().startswith("Atualizado às")
 
     window.test_read_only_endpoints()
     qtbot.waitUntil(

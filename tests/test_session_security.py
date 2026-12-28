@@ -139,7 +139,7 @@ def test_rescan_discards_stale_router_sessions_before_building_snapshots(
         return new_discoveries
 
     class ExternalCollector:
-        async def collect(self, host: str) -> dict[str, bool]:
+        async def collect(self, host: str, **_kwargs) -> dict[str, bool]:
             return {"available": True}
 
     monkeypatch.setattr(service_module, "discover_network", lambda: NetworkContext())

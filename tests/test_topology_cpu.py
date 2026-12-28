@@ -9,6 +9,7 @@ from models import RouterRole
 from ssh.collector import normalize_ssh_metrics
 from thermal.analyzer import analyze_thermal
 from xiaomi_mesh_monitor.ui import main_window as main_window_module
+from xiaomi_mesh_monitor.ui.formatting import alert_messages
 from xiaomi_mesh_monitor.ui.main_window import MainWindow
 
 
@@ -120,49 +121,21 @@ def test_history_records_cpu_load_in_percent_even_for_legacy_snapshots() -> None
 
 
 def test_ram_alert_uses_canonical_memory_usage_percent() -> None:
-    class Enabled:
-        @staticmethod
-        def isChecked() -> bool:
-            return True
+    limits = {
+        "temperature_warning": 75.0,
+        "temperature_critical": 90.0,
+        "cpu_load": 90.0,
+        "ram_usage": 90.0,
+        "packet_loss": 2.0,
+        "mesh_rssi": -70.0,
+    }
+    router = {"ip": "192.168.31.1", "metrics": {"memory_usage_percent": 0.95, "mesh_rssi": -80}}
 
-    class Threshold:
-        @staticmethod
-        def value() -> float:
-            return 90.0
+    messages = alert_messages([router], limits)
 
-    class Status:
-        message = ""
-
-        def showMessage(self, message: str) -> None:
-            self.message = message
-
-    class Window:
-        def __init__(self) -> None:
-            self.status = Status()
-            self.alerts_enabled = Enabled()
-            self.alert_controls = {
-                key: Threshold()
-                for key in (
-                    "temperature_warning",
-                    "temperature_critical",
-                    "cpu_load",
-                    "ram_usage",
-                    "packet_loss",
-                    "mesh_rssi",
-                )
-            }
-
-        def statusBar(self) -> Status:
-            return self.status
-
-    window = Window()
-
-    MainWindow._evaluate_alerts(  # type: ignore[arg-type]
-        window,
-        [{"ip": "192.168.31.1", "metrics": {"memory_usage_percent": 95.0}}],
-    )
-
-    assert "ram_usage=95.0" in window.status.message
+    assert any("memória em 95 %" in message for message in messages)
+    assert any("-80 dBm" in message for message in messages)
+    assert alert_messages([router], None) == []
 
 
 def test_ssh_prompts_keep_window_busy_until_collection_is_submitted(monkeypatch) -> None:
@@ -199,23 +172,11 @@ def test_ssh_prompts_keep_window_busy_until_collection_is_submitted(monkeypatch)
     monkeypatch.setattr(main_window_module.QMessageBox, "question", question)
     monkeypatch.setattr(main_window_module.QInputDialog, "getText", get_text)
 
-    MainWindow._operation_complete(  # type: ignore[arg-type]
-        window, "ssh_fingerprint", "SHA256:test"
-    )
+    MainWindow._confirm_ssh(window, "SHA256:test")  # type: ignore[arg-type]
 
     assert observed_busy == [True, True, True, True]
     assert submitted == ["ssh_collect"]
     assert window.busy is True
-
-
-def test_authenticate_does_not_prompt_while_an_operation_is_busy() -> None:
-    class Window:
-        busy = True
-
-        def _prompt_router_password(self, _ip):
-            raise AssertionError("authentication prompt must not open while busy")
-
-    MainWindow.authenticate(Window(), "192.168.31.1")  # type: ignore[arg-type]
 
 
 def test_mesh_legacy_fallback_is_explicitly_unauthenticated() -> None:

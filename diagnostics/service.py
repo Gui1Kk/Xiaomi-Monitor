@@ -6,7 +6,7 @@ import asyncio
 import csv
 import json
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -108,16 +108,18 @@ class MonitorService:
         self._ssh_errors: dict[str, tuple[str, ...]] = {}
         self._topology_metrics: dict[str, dict[str, Any]] = {}
         self._candidate_failures: dict[str, float] = {}
+        # Called with a partial state as soon as routers are identified.
+        self.on_progress: Callable[[MonitorState], None] | None = None
         self._closing = False
         self._external = ExternalMetricsCollector(timeout=request_timeout)
 
     async def _collect_gateway_metrics(
-        self, network: NetworkContext
+        self, network: NetworkContext, *, quick: bool = False
     ) -> dict[str, Any | None]:
         if not network.gateway:
             return {}
         try:
-            return await self._external.collect(network.gateway)
+            return await self._external.collect(network.gateway, quick=quick)
         except ValueError:
             return {}
 
@@ -226,8 +228,8 @@ class MonitorService:
         network = await asyncio.to_thread(discover_network)
         discoveries, gateway_metrics, internet = await asyncio.gather(
             discover_routers(network, timeout=self.discovery_timeout, manual_hosts=manual_hosts),
-            self._collect_gateway_metrics(network),
-            self._external.collect(self.internet_probe_host),
+            self._collect_gateway_metrics(network, quick=True),
+            self._external.collect(self.internet_probe_host, quick=True),
         )
         network = replace(
             network,
@@ -271,6 +273,20 @@ class MonitorService:
         self._topology_metrics.clear()
         await self._reconcile_router_sessions(discoveries)
         self._discoveries = {item.ip: item for item in discoveries}
+        if self.on_progress is not None and discoveries:
+            partial = [
+                self._identity_snapshot(
+                    item,
+                    network,
+                    {"mesh_topology": public_topos[item.ip]} if item.ip in public_topos else {},
+                )
+                for item in discoveries
+            ]
+            self.on_progress(
+                MonitorState(
+                    network=network, routers=tuple(self._reconcile_mesh_topology(partial))
+                )
+            )
         snapshots = list(
             await asyncio.gather(
                 *(self._initial_snapshot(item, network) for item in discoveries)
@@ -338,14 +354,32 @@ class MonitorService:
     ) -> RouterSnapshot:
         ports, external = await asyncio.gather(
             probe_ports(discovery.ip, timeout=max(self.discovery_timeout, 2.5)),
-            self._external.collect(discovery.ip),
+            self._first_metrics(discovery.ip, network),
         )
-        metrics: dict[str, Any | None] = dict(external)
+        return replace(
+            self._identity_snapshot(discovery, network, dict(external)),
+            ports=ports,
+            online=bool(external.get("available")),
+            last_seen=datetime.now(UTC) if external.get("available") else None,
+        )
+
+    async def _first_metrics(self, ip: str, network: NetworkContext) -> dict[str, Any | None]:
+        if ip == network.gateway and network.gateway_metrics:
+            return network.gateway_metrics
+        return await self._external.collect(ip, quick=True)
+
+    def _identity_snapshot(
+        self,
+        discovery: RouterDiscovery,
+        network: NetworkContext,
+        metrics: dict[str, Any | None],
+    ) -> RouterSnapshot:
+        """Everything known from discovery alone; the router just answered, so it is online."""
         mac = next((neighbor.mac for neighbor in network.neighbors if neighbor.ip == discovery.ip), None)
         info = discovery.info
         identity = extract_identity(info)
         client = self._clients.get(discovery.ip)
-        snapshot = RouterSnapshot(
+        return RouterSnapshot(
             ip=discovery.ip,
             mac=mac,
             model=identity["model"],
@@ -356,16 +390,14 @@ class MonitorService:
             role_evidence=discovery.role_evidence,
             discovery_sources=(discovery.source,),
             api_paths=discovery.working_paths,
-            ports=ports,
             metrics=metrics,
             raw_info=info,
             thermal=analyze_thermal(metrics),
-            online=bool(external.get("available")),
+            online=True,
             authenticated=bool(client and client.authenticated),
-            last_seen=datetime.now(UTC) if external.get("available") else None,
+            last_seen=datetime.now(UTC),
             errors=discovery.errors,
         )
-        return snapshot
 
     def _password_provider(self, ip: str):
         def provide() -> str:

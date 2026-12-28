@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import ipaddress
-import json
 import logging
 import platform
 import re
 import socket
 import subprocess
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import psutil
@@ -95,12 +95,6 @@ def _interface_mac(adapter_name: str | None) -> str | None:
     return None
 
 
-def _as_list(value: Any) -> list[Any]:
-    if value is None:
-        return []
-    return value if isinstance(value, list) else [value]
-
-
 def _is_private_ipv4(value: Any) -> bool:
     if not isinstance(value, str):
         return False
@@ -111,41 +105,74 @@ def _is_private_ipv4(value: Any) -> bool:
     return isinstance(addr, ipaddress.IPv4Address) and addr.is_private and not addr.is_link_local
 
 
-def _windows_details(runner: Runner, timeout: float) -> dict[str, Any]:
-    script = (
-        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
-        "$cfg=Get-NetIPConfiguration | Where-Object {$_.IPv4Address -and $_.NetAdapter.Status -eq 'Up'};"
-        "$routes=Get-NetRoute -AddressFamily IPv4 | Select-Object DestinationPrefix,NextHop,InterfaceAlias,RouteMetric,InterfaceMetric;"
-        "$neighbors=Get-NetNeighbor -AddressFamily IPv4 | Where-Object {$_.IPAddress -notlike '224.*'} | "
-        "Select-Object IPAddress,LinkLayerAddress,@{N='State';E={$_.State.ToString()}},InterfaceAlias;"
-        "[pscustomobject]@{Config=$cfg | ForEach-Object {[pscustomobject]@{Alias=$_.InterfaceAlias;"
-        "IPv4=$_.IPv4Address.IPAddress;Prefix=$_.IPv4Address.PrefixLength;Gateway=$_.IPv4DefaultGateway.NextHop;"
-        "DNS=$_.DNSServer.ServerAddresses}};Routes=$routes;Neighbors=$neighbors}|ConvertTo-Json -Depth 6 -Compress"
-    )
-    completed = runner(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], timeout)
-    if completed.returncode != 0 or not completed.stdout.strip():
-        raise RuntimeError((completed.stderr or "PowerShell network discovery failed").strip())
-    data = json.loads(completed.stdout)
-    configs = _as_list(data.get("Config"))
-    routes = _as_list(data.get("Routes"))
-    neighbors = _as_list(data.get("Neighbors"))
-    default_routes = [
-        route
-        for route in routes
-        if route.get("DestinationPrefix") == "0.0.0.0/0" and route.get("NextHop")
-    ]
-    default_routes.sort(
-        key=lambda route: (
-            not _is_private_ipv4(route.get("NextHop")),
-            int(route.get("RouteMetric") or 0) + int(route.get("InterfaceMetric") or 0),
+_DEFAULT_ROUTE = re.compile(
+    r"^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+([0-9.]+)\s+([0-9.]+)\s+(\d+)\s*$", re.MULTILINE
+)
+
+
+def _dns_servers(ipconfig: str, ipv4: str) -> tuple[str, ...]:
+    """DNS servers of the adapter that owns ``ipv4``, in any Windows language."""
+    for section in re.split(r"\n(?=\S)", ipconfig):
+        if not re.search(rf":\s*{re.escape(ipv4)}(?![0-9.])", section):
+            continue
+        # Only server rows have addresses; DNS suffix rows hold names or nothing.
+        match = re.search(
+            r"DNS[^:\n]*:[ \t]*([0-9.]+[ \t]*(?:\n[ \t]+[0-9.]+[ \t]*(?=\n|$))*)", section
         )
+        return tuple(match.group(1).split()) if match else ()
+    return ()
+
+
+def _windows_details(runner: Runner, timeout: float) -> dict[str, Any]:
+    """Read routes, ARP and DNS with native tools.
+
+    The Get-Net* cmdlets give the same data but take 2 to 8 seconds on a busy
+    computer, long enough to time out and hide the mesh nodes.
+    """
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        route = pool.submit(runner, ["route", "print", "-4"], timeout)
+        neighbors = pool.submit(_portable_neighbors, runner, timeout, (["arp", "-a"],))
+        adapters = pool.submit(runner, ["ipconfig", "/all"], timeout)
+        defaults = [
+            {
+                "DestinationPrefix": "0.0.0.0/0",
+                "NextHop": gateway,
+                "InterfaceAddress": interface,
+                "RouteMetric": int(metric),
+            }
+            for gateway, interface, metric in _DEFAULT_ROUTE.findall(route.result().stdout)
+        ]
+        found = neighbors.result()
+        try:
+            ipconfig = adapters.result().stdout
+        except (OSError, subprocess.SubprocessError):
+            ipconfig = ""  # DNS is only informative
+    if not defaults:
+        raise RuntimeError("no IPv4 default route")
+    # A VPN may own a default route too: the router is behind the private one.
+    defaults.sort(key=lambda item: (not _is_private_ipv4(item["NextHop"]), item["RouteMetric"]))
+    chosen = defaults[0]
+    ipv4 = chosen["InterfaceAddress"]
+    alias, prefix = next(
+        (
+            (name, _prefix_from_netmask(address.netmask))
+            for name, addresses in psutil.net_if_addrs().items()
+            for address in addresses
+            if address.address == ipv4
+        ),
+        (None, None),
     )
-    preferred_alias = default_routes[0].get("InterfaceAlias") if default_routes else None
-    chosen = next(
-        (config for config in configs if config.get("Alias") == preferred_alias),
-        next((config for config in configs if config.get("Gateway")), configs[0] if configs else {}),
-    )
-    return {"config": chosen, "routes": routes, "neighbors": neighbors}
+    return {
+        "config": {
+            "Alias": alias,
+            "IPv4": ipv4,
+            "Prefix": prefix,
+            "Gateway": chosen["NextHop"],
+            "DNS": _dns_servers(ipconfig, ipv4),
+        },
+        "routes": defaults,
+        "neighbors": found,
+    }
 
 
 def _portable_gateway(runner: Runner, timeout: float) -> str | None:
@@ -166,8 +193,11 @@ def _portable_gateway(runner: Runner, timeout: float) -> str | None:
     return None
 
 
-def _portable_neighbors(runner: Runner, timeout: float) -> tuple[Neighbor, ...]:
-    commands = (["ip", "neighbor", "show"], ["arp", "-a"])
+def _portable_neighbors(
+    runner: Runner,
+    timeout: float,
+    commands: tuple[list[str], ...] = (["ip", "neighbor", "show"], ["arp", "-a"]),
+) -> tuple[Neighbor, ...]:
     found: dict[str, Neighbor] = {}
     pattern = re.compile(
         r"(?P<ip>\d{1,3}(?:\.\d{1,3}){3}).*?(?P<mac>[0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5})"
@@ -205,30 +235,14 @@ def discover_network(*, runner: Runner = _run, timeout: float = 4.0) -> NetworkC
         try:
             details = _windows_details(runner, timeout)
             config = details["config"]
-            adapter = config.get("Alias") or adapter
-            ipv4_value = config.get("IPv4")
-            if isinstance(ipv4_value, list):
-                ipv4_value = ipv4_value[0] if ipv4_value else None
-            ipv4 = ipv4_value or ipv4
-            prefix_value = config.get("Prefix")
-            if isinstance(prefix_value, list):
-                prefix_value = prefix_value[0] if prefix_value else None
-            prefix = int(prefix_value) if prefix_value is not None else prefix
-            gateway_value = config.get("Gateway")
-            gateway = gateway_value[0] if isinstance(gateway_value, list) and gateway_value else gateway_value
-            dns = tuple(str(item) for item in _as_list(config.get("DNS")) if item)
+            adapter = config["Alias"] or adapter
+            ipv4 = config["IPv4"]
+            prefix = config["Prefix"] if config["Prefix"] is not None else prefix
+            gateway = config["Gateway"]
+            dns = config["DNS"]
             routes = tuple(details["routes"])
-            neighbors = tuple(
-                Neighbor(
-                    ip=str(item.get("IPAddress")),
-                    mac=(str(item.get("LinkLayerAddress")).replace("-", ":").lower() if item.get("LinkLayerAddress") else None),
-                    state=(str(item.get("State")) if item.get("State") is not None else None),
-                    interface=item.get("InterfaceAlias"),
-                )
-                for item in details["neighbors"]
-                if item.get("IPAddress")
-            )
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+            neighbors = details["neighbors"]
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             errors.append(f"windows discovery: {type(exc).__name__}: {exc}")
 
     if gateway is None:

@@ -68,3 +68,61 @@ def test_active_interface_prefers_adapter_used_by_default_route_over_vpn(monkeyp
     monkeypatch.setattr(network_module, "_socket_local_ip", lambda: "192.168.31.100")
 
     assert network_module._active_interface() == ("Ethernet 2", "192.168.31.100", 24)
+
+
+ROUTES = """
+Rotas ativas:
+          0.0.0.0          0.0.0.0         26.0.0.1    26.175.169.66      2
+          0.0.0.0          0.0.0.0     192.168.31.1   192.168.31.100    281
+Rotas persistentes:
+          0.0.0.0          0.0.0.0         26.0.0.1    9256
+"""
+ADAPTERS = """
+Adaptador Ethernet Radmin VPN:
+
+   Endereço IPv4. . . . . . . .  . . . . . . . : 26.175.169.66(Preferencial)
+   Servidores DNS. . . . . . . . . . . . . . . : 26.0.0.9
+Adaptador Ethernet Ethernet 2:
+
+   Sufixo DNS específico de conexão. . . . . . : lan
+   Endereço IPv4. . . . . . . .  . . . . . . . : 192.168.31.100(Preferencial)
+   Servidores DNS. . . . . . . . . . . . . . . : 192.168.31.1
+                                                 1.1.1.1
+   NetBIOS em Tcpip. . . . . . . . . . . . . . : Habilitado
+"""
+ARP = """
+Interface: 192.168.31.100 --- 0xb
+  192.168.31.1          00-00-00-00-00-01     dinâmico
+"""
+
+
+def test_windows_discovery_picks_the_lan_even_when_a_vpn_has_a_better_metric(
+    monkeypatch,
+) -> None:
+    def address(ip: str, mask: str) -> SimpleNamespace:
+        return SimpleNamespace(family=socket.AF_INET, address=ip, netmask=mask)
+
+    monkeypatch.setattr(
+        network_module.psutil,
+        "net_if_addrs",
+        lambda: {
+            "Radmin VPN": [address("26.175.169.66", "255.0.0.0")],
+            "Ethernet 2": [address("192.168.31.100", "255.255.255.0")],
+        },
+    )
+    monkeypatch.setattr(network_module.platform, "system", lambda: "Windows")
+    outputs = {"route": ROUTES, "ipconfig": ADAPTERS, "arp": ARP}
+
+    def runner(args: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 0, stdout=outputs[args[0]], stderr="")
+
+    context = network_module.discover_network(runner=runner)
+
+    assert context.adapter_name == "Ethernet 2"
+    assert context.gateway == "192.168.31.1"
+    assert context.subnet == "192.168.31.0/24"
+    assert context.dns == ("192.168.31.1", "1.1.1.1")
+    assert [(item.ip, item.mac) for item in context.neighbors] == [
+        ("192.168.31.1", "00:00:00:00:00:01")
+    ]
+    assert context.errors == ()
