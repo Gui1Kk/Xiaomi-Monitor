@@ -310,7 +310,7 @@ def test_is_xiaomi_info_rejects_nonzero_code_and_main_window_queues_actions(qtbo
     win = MainWindow(FakeSvc(), ThermalExperimentStore(tmp_path / "ab.db"))
     qtbot.addWidget(win)
     # Preloaded history on init + window selection preserved across _render_state
-    assert "192.168.31.1 temperature" in win.history
+    qtbot.waitUntil(lambda: "192.168.31.1 temperature" in win.history, timeout=3_000)
     win._select_history_window(86400)
     assert win._history_window_seconds == 86400
     win.state = win.service.state

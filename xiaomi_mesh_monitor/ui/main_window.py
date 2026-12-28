@@ -16,6 +16,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from concurrent.futures import wait as wait_futures
 from datetime import UTC, datetime
+from html import escape
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,7 @@ from qfluentwidgets import (
     FluentWindow,
     IndeterminateProgressBar,
     InfoBar,
+    InfoBarIcon,
     InfoBarPosition,
     LineEdit,
     NavigationItemPosition,
@@ -282,6 +284,9 @@ class MainWindow(FluentWindow):
         # ip -> (password, remember) until the router answers; memory only.
         self._pending_logins: dict[str, tuple[str, bool]] = {}
         self._auto_login_retry_at: dict[str, float] = {}
+        self._auto_login_warned: set[str] = set()
+        self._manual_hosts: tuple[str, ...] = ()
+        self._read_test: Any = None
         self._recent_failures: list[str] = []
         self.active_test: tuple[str, str] | None = None
         self.pending_ssh_ip: str | None = None
@@ -373,6 +378,7 @@ class MainWindow(FluentWindow):
         alert_layout = QHBoxLayout(self.alert_card)
         alert_layout.setContentsMargins(16, 12, 16, 12)
         self.alert_text = BodyLabel()
+        self.alert_text.setTextFormat(Qt.TextFormat.PlainText)  # holds router names
         self.alert_text.setWordWrap(True)
         alert_layout.addWidget(self.alert_text)
         self.alert_card.setVisible(False)
@@ -419,7 +425,18 @@ class MainWindow(FluentWindow):
             "detailsPage", FIF.WIFI, "Roteadores", "Detalhes do roteador", scroll=True
         )
         self.detail_tabs = SegmentedWidget()
-        layout.addWidget(self.detail_tabs, 0, Qt.AlignmentFlag.AlignLeft)
+        # Many routers scroll inside the strip instead of widening the page.
+        holder = QWidget()
+        strip = QHBoxLayout(holder)
+        strip.setContentsMargins(0, 0, 0, 0)
+        strip.addWidget(self.detail_tabs, 0, Qt.AlignmentFlag.AlignVCenter)
+        strip.addStretch()
+        self.detail_strip = ScrollArea()
+        self.detail_strip.setWidget(holder)
+        self.detail_strip.setWidgetResizable(True)
+        self.detail_strip.setFixedHeight(44)
+        self.detail_strip.enableTransparentBackground()
+        layout.addWidget(self.detail_strip)
         self.detail_login = PrimaryPushButton(FIF.PEOPLE, "Entrar para ver tudo")
         self.detail_login.clicked.connect(lambda: self.authenticate(self._detail_ip))
         self.detail_login.setVisible(False)
@@ -436,6 +453,7 @@ class MainWindow(FluentWindow):
                 form.addWidget(BodyLabel(label), row, 0)
                 value = BodyLabel(MISSING)
                 value.setTextFormat(Qt.TextFormat.PlainText)
+                value.setWordWrap(True)
                 value.setAlignment(Qt.AlignmentFlag.AlignRight)
                 value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
                 form.addWidget(value, row, 1)
@@ -543,6 +561,8 @@ class MainWindow(FluentWindow):
             button.clicked.connect(lambda _checked=False, f=fmt: self.export(f))
             controls.addWidget(button)
         controls.addStretch()
+        layout.addLayout(controls)
+        controls = QHBoxLayout()
         self.manual_host_input = LineEdit()
         self.manual_host_input.setPlaceholderText("IP do roteador")
         self.manual_host_input.setFixedWidth(170)
@@ -551,6 +571,7 @@ class MainWindow(FluentWindow):
         manual_button = PushButton(FIF.SEARCH, "Procurar neste IP")
         manual_button.clicked.connect(self._startup_manual)
         controls.addWidget(manual_button)
+        controls.addStretch()
         layout.addLayout(controls)
 
         self.router_table = _table(
@@ -624,13 +645,21 @@ class MainWindow(FluentWindow):
         layout.addStretch()
 
     def _notify(self, level: str, title: str, text: str = "") -> None:
-        getattr(InfoBar, level)(
-            title,
-            text,
+        bar = InfoBar(
+            InfoBarIcon[level.upper()],
+            "",
+            "",
             duration=8_000 if level in {"error", "warning"} else 4_000,
             position=InfoBarPosition.TOP_RIGHT,
             parent=self,
         )
+        # Texts hold router names: choose plain text before they reach the labels,
+        # or a name with HTML could load files.
+        for label, content in ((bar.titleLabel, title), (bar.contentLabel, text)):
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setVisible(bool(content))
+        bar.title, bar.content = title, text
+        bar.show()
 
     # ---- saved passwords ----------------------------------------------------
 
@@ -718,8 +747,10 @@ class MainWindow(FluentWindow):
         QTimer.singleShot(0, lambda: self._run_or_queue(label, callback))
 
     def startup(self, manual_hosts: tuple[str, ...] = ()) -> None:
+        # Later searches keep the address the user typed.
+        self._manual_hosts = manual_hosts = manual_hosts or self._manual_hosts
         if self.busy:
-            self._run_or_queue("Nova busca", lambda: self.startup(manual_hosts))
+            self._run_or_queue("Nova busca", self.startup)
             return
         self._set_busy(True, "Procurando roteadores na rede…")
         self.bridge.submit("startup", lambda: self.service.startup(manual_hosts=manual_hosts))
@@ -768,7 +799,10 @@ class MainWindow(FluentWindow):
 
     def _show_partial(self, state: Any) -> None:
         """Routers appear as soon as they are identified, before ports and latency."""
+        if self.cards:
+            return  # A new search must not blank values already on screen.
         self.state = state
+        self.empty_card.setVisible(False)
         self._render_overview()
         self._render_details()
         self.statusBar().showMessage("Roteadores encontrados. Lendo os detalhes…")
@@ -777,12 +811,14 @@ class MainWindow(FluentWindow):
         if operation == "ssh_fingerprint":
             self._confirm_ssh(str(result))
             return
+        if operation == "history":
+            self._merge_persisted_history(result)
+            return
         operation = operation.partition(" ")[0]
         self._set_busy(False, "")
         if operation == "test_endpoints":
-            self.diagnostics_text.setPlainText(
-                json.dumps(result, default=str, indent=2, ensure_ascii=False)
-            )
+            self._read_test = result
+            self._render_diagnostics()
             self.statusBar().showMessage("Teste de leitura concluído")
         elif operation == "auto_login":
             self._auto_login_complete(dict(result or {}))
@@ -841,16 +877,20 @@ class MainWindow(FluentWindow):
 
     def _auto_login_complete(self, failures: dict[str, str]) -> None:
         for ip, reason in failures.items():
-            self._auto_login_retry_at[ip] = math.inf
             self._record_failure("auto_login", f"{ip}: {reason}")
             name = router_name(self._router(ip))
             if reason == "AuthenticationRejected":
                 # Retrying a refused password on every launch can lock the router.
+                self._auto_login_retry_at[ip] = math.inf
                 self.credentials.delete_password(ip)
                 text = f"{name} ({ip}) recusou a senha salva, e ela foi apagada. Entre de novo."
+            elif ip in self._auto_login_warned:
+                continue
             else:
-                text = f"{name} ({ip}) não aceitou a entrada automática agora. Use o botão Entrar."
+                self._auto_login_warned.add(ip)
+                text = f"{name} ({ip}) não respondeu à entrada automática. Tento de novo sozinho."
             self._notify("warning", "Entrada automática falhou", text)
+        self._auto_login_warned &= set(failures)
 
     def _login_complete(self, ip: str) -> None:
         password, remember = self._pending_logins.pop(ip, ("", False))
@@ -865,6 +905,8 @@ class MainWindow(FluentWindow):
             self._notify("warning", "Senha não salva", "O Windows não guardou a senha deste roteador.")
 
     def _operation_failed(self, operation: str, message: str) -> None:
+        if operation == "history":
+            return  # Already logged; the charts start empty.
         operation, _, ip = operation.partition(" ")
         self._pending_logins.pop(ip, None)
         if operation in {"ssh_fingerprint", "ssh_collect"}:
@@ -875,7 +917,7 @@ class MainWindow(FluentWindow):
         if message.startswith("AuthenticationRejected"):
             self._notify("error", "Senha recusada", f"{ip} não aceitou a senha. Tente de novo.")
         elif operation != "refresh":
-            self._notify("error", title, message)
+            self._notify("error", title, "A causa técnica está em Diagnóstico.")
         if operation == "startup":
             self.empty_card.setVisible(not self.cards)
             self.refresh_timer.start()
@@ -890,7 +932,7 @@ class MainWindow(FluentWindow):
         self._render_overview()
         self._render_details()
         self._render_devices()
-        self._render_diagnostics(network, routers, state.get("diagnostics"))
+        self._render_diagnostics()
         for router in routers:
             self._record_history(router)
         self._record_internet_history(network)
@@ -985,6 +1027,7 @@ class MainWindow(FluentWindow):
                 )
         if self._detail_ip:
             self.detail_tabs.setCurrentItem(self._detail_ip)
+            self.detail_strip.ensureWidgetVisible(self.detail_tabs.items[self._detail_ip])
         data = routers.get(self._detail_ip, {})
         self.detail_login.setVisible(bool(data) and not data.get("authenticated"))
         for label, reader, needs_login in self._detail_values:
@@ -1028,9 +1071,11 @@ class MainWindow(FluentWindow):
             ],
         )
 
-    def _render_diagnostics(
-        self, network: dict[str, Any], routers: list[Any], diagnostics: Any
-    ) -> None:
+    def _render_diagnostics(self) -> None:
+        state = as_mapping(self.state)
+        network = as_mapping(state.get("network"))
+        routers = state.get("routers") or ()
+        diagnostics = state.get("diagnostics")
         _fill(
             self.network_table,
             [
@@ -1060,6 +1105,7 @@ class MainWindow(FluentWindow):
             {
                 "messages": diagnostics or (),
                 "recent_failures": self._recent_failures,
+                "read_test": self._read_test,
                 "service": getattr(self.service, "diagnostic_details", dict)(),
             },
             default=str,
@@ -1098,11 +1144,16 @@ class MainWindow(FluentWindow):
         loader = getattr(self.service, "history_rows", None)
         if not callable(loader):
             return
-        try:
-            rows = loader(hours=24)
-        except Exception:
-            logger.exception("Could not load persisted history")
-            return
+
+        def load() -> dict[str, list[tuple[float, float]]]:
+            return self._history_series(loader(hours=24))
+
+        # A full day takes about a second: read it away from the window.
+        self.bridge.submit("history", lambda: asyncio.to_thread(load))
+
+    @staticmethod
+    def _history_series(rows: list[dict[str, Any]]) -> dict[str, list[tuple[float, float]]]:
+        history: dict[str, list[tuple[float, float]]] = {}
         for row in rows:
             try:
                 timestamp = datetime.fromisoformat(str(row["observed_at"])).timestamp()
@@ -1110,9 +1161,19 @@ class MainWindow(FluentWindow):
                 continue
             ip = str(row.get("router_ip") or "")
             for metric, value in _history_values({"metrics": as_mapping(row.get("metrics"))}).items():
-                self.history.setdefault(f"{ip} {metric}", []).append((timestamp, value))
-        for samples in self.history.values():
+                history.setdefault(f"{ip} {metric}", []).append((timestamp, value))
+        for samples in history.values():
             samples.sort()
+        return history
+
+    def _merge_persisted_history(
+        self, persisted: dict[str, list[tuple[float, float]]]
+    ) -> None:
+        for name, samples in persisted.items():
+            live = self.history.get(name, [])
+            if live:
+                samples = [sample for sample in samples if sample[0] < live[0][0]]
+            self.history[name] = samples + live
         self._draw_history()
 
     def _record_history(self, router: Any) -> None:
@@ -1175,7 +1236,8 @@ class MainWindow(FluentWindow):
                 ys,
                 pen=pg.mkPen(SERIES_COLORS[index % len(SERIES_COLORS)], width=2),
                 connect="finite",
-                name=f"{router_name(data)} ({owner})" if data else owner,
+                # The legend renders HTML and the router chooses its own name.
+                name=escape(f"{router_name(data)} ({owner})" if data else owner),
             )
             drawn += 1
         needs_login = metric not in {"ping", "loss", "rssi", "mesh_link"}
@@ -1216,7 +1278,7 @@ class MainWindow(FluentWindow):
         if not safe_ip:
             return
         if self.busy:
-            self._run_or_queue("Leitura por SSH", lambda: self.start_ssh_collection(safe_ip))
+            self._run_or_queue(f"Leitura por SSH de {safe_ip}", lambda: self.start_ssh_collection(safe_ip))
             return
         self.pending_ssh_ip = safe_ip
         self._set_busy(True, f"Conferindo a identidade SSH de {safe_ip}…")

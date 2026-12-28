@@ -4,11 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import math
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QPixmap
+from PySide6.QtWidgets import QLabel
+from qfluentwidgets import InfoBar, qrouter
 
-from models import MonitorState, NetworkContext, RouterRole, RouterSnapshot
+from models import (
+    MonitorState,
+    NetworkContext,
+    RouterRole,
+    RouterSnapshot,
+    ThermalAssessment,
+    ThermalStatus,
+)
 from xiaomi_mesh_monitor.app.thermal_experiments import ThermalExperimentStore
 from xiaomi_mesh_monitor.ui.formatting import (
     CPU,
@@ -69,6 +81,9 @@ def service() -> Service:
 
 @pytest.fixture
 def window(qtbot, tmp_path, service):
+    # The library's back-button history is global and keeps windows of earlier tests.
+    qrouter.history.clear()
+    qrouter.stackHistories.clear()
     win = MainWindow(service, ThermalExperimentStore(tmp_path / "ab.db"))
     qtbot.addWidget(win)
     win.show()
@@ -141,10 +156,10 @@ def test_a_full_day_of_history_loads_quickly(qtbot, tmp_path, service) -> None:
         }
         for index in range(16_000)
     ]
-    began = datetime.now(UTC)
     win = MainWindow(service, ThermalExperimentStore(tmp_path / "day.db"))
     qtbot.addWidget(win)
-    assert (datetime.now(UTC) - began).total_seconds() < 5  # was quadratic: minutes
+    # Loaded in the background; it was quadratic and took minutes.
+    qtbot.waitUntil(lambda: bool(win.history), timeout=5_000)
     assert len(win.history["192.168.31.1 ping"]) == 16_000
     win.close()
 
@@ -186,3 +201,78 @@ def test_missing_values_are_never_invented() -> None:
     assert format_bytes(1536) == "1,5 KB"
     assert format_bytes(None) is None
     assert format_uptime(93_784) == "1 d 2 h"
+
+
+def test_a_router_name_with_html_never_loads_files(qtbot, tmp_path, window, service) -> None:
+    image = QPixmap(300, 200)
+    image.fill()
+    path = tmp_path / "x.png"
+    assert image.save(str(path))
+    evil = f'<img src="{path.as_uri()}">'
+    service.state = replace(
+        service.state,
+        routers=(
+            replace(
+                MAIN,
+                display_name=evil,
+                metrics={"ping_ms": 1.0, "mesh_backhaul": evil},
+                thermal=ThermalAssessment(status=ThermalStatus.CONFIRMED),
+            ),
+        ),
+    )
+    _finish_startup(window, service)
+    qtbot.waitUntil(lambda: not window.busy, timeout=3_000)
+    window.refresh()
+    qtbot.waitUntil(lambda: evil in window.cards["192.168.31.1"].title.text(), timeout=3_000)
+    window._notify("warning", evil, evil)
+
+    assert window.alert_text.text().startswith("<img") or evil in window.alert_text.text()
+    for label in window.findChildren(QLabel):
+        if evil in label.text():
+            assert label.textFormat() == Qt.TextFormat.PlainText, label.objectName()
+    bar = window.findChildren(InfoBar)[-1]
+    assert bar.titleLabel.isVisible()
+    assert bar.titleLabel.text().replace("\n", "").startswith("<img")
+    for _sample, label in window.plot.plotItem.legend.items:
+        assert "&lt;img" in label.text and label.height() < 100
+
+
+def test_read_test_report_survives_refreshes(qtbot, window, service) -> None:
+    _finish_startup(window, service)
+    qtbot.waitUntil(lambda: not window.busy, timeout=3_000)
+    window._operation_complete("test_endpoints", {"probe": "report-marker"})
+    window.refresh()
+    qtbot.waitUntil(lambda: not window.busy, timeout=3_000)
+    assert "report-marker" in window.diagnostics_text.toPlainText()
+
+
+def test_auto_login_retries_after_a_timeout_but_not_after_a_refusal(window) -> None:
+    window._auto_login_complete({"192.168.31.1": "ConnectTimeout"})
+    assert window._auto_login_retry_at.get("192.168.31.1") != math.inf
+    window._auto_login_complete({"192.168.31.1": "AuthenticationRejected"})
+    assert window._auto_login_retry_at["192.168.31.1"] == math.inf
+
+
+def test_new_search_keeps_values_and_the_typed_address(window) -> None:
+    complete = replace(window.state, routers=(replace(MAIN, metrics={"ping_ms": 1.0}), NODE))
+    window.state = complete
+    window._show_partial(replace(complete, routers=(MAIN, NODE)))
+    assert window.state is complete
+    window.startup(("192.168.31.50",))
+    window.startup()
+    assert window._manual_hosts == ("192.168.31.50",)
+
+
+def test_many_routers_do_not_widen_the_details_page(window) -> None:
+    window.state = replace(
+        window.state,
+        routers=tuple(
+            replace(NODE, ip=f"192.168.31.{n}", display_name=f"Roteador do quarto {n}")
+            for n in range(2, 8)
+        ),
+    )
+    window._render_state()
+    assert len(window.detail_tabs.items) == 6
+    assert window.detail_tabs.sizeHint().width() > 1000
+    # The strip scrolls by itself, so the page does not have to.
+    assert window.detail_strip.minimumSizeHint().width() < 200

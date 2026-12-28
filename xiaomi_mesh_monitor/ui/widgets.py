@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from html import escape
 from typing import Any
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
@@ -103,6 +104,8 @@ class MeshMap(QWidget):
     router_selected = Signal(str)
 
     _BOX = QSize(250, 64)
+    _MIN_BOX_WIDTH = 210
+    _LINK = 96
     _ROW = 84
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -112,7 +115,7 @@ class MeshMap(QWidget):
         self._boxes: list[tuple[QRectF, str]] = []
         self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setMinimumWidth(3 * self._BOX.width() + 100)
+        self.setMinimumWidth(3 * self._MIN_BOX_WIDTH + 2 * self._LINK)
         self.setFixedHeight(self._ROW + 16)
 
     def set_state(self, internet: bool | None, routers: list[Any], gateway: str = "") -> None:
@@ -136,7 +139,11 @@ class MeshMap(QWidget):
         self.update()
 
     def _place(self, column: int, center_y: float) -> QRectF:
-        width, height = self._BOX.width(), self._BOX.height()
+        height = self._BOX.height()
+        width = max(
+            self._MIN_BOX_WIDTH,
+            min(self._BOX.width(), (self.width() - 2 - 2 * self._LINK) / 3),
+        )
         free = max(0, self.width() - 2 - 3 * width)
         return QRectF(1 + column * (width + free / 2), center_y - height / 2, width, height)
 
@@ -166,7 +173,13 @@ class MeshMap(QWidget):
             painter.drawText(text, flag | Qt.AlignmentFlag.AlignLeft, elided)
 
     def _draw_link(
-        self, painter: QPainter, start: QRectF, end: QRectF, label: str, color: str, solid: bool
+        self,
+        painter: QPainter,
+        start: QRectF,
+        end: QRectF,
+        labels: tuple[str, ...],
+        color: str,
+        solid: bool,
     ) -> None:
         a = QPointF(start.right(), start.center().y())
         b = QPointF(end.left(), end.center().y())
@@ -176,11 +189,12 @@ class MeshMap(QWidget):
         style = Qt.PenStyle.SolidLine if solid else Qt.PenStyle.DashLine
         painter.setPen(QPen(QColor(color), 2, style))
         painter.drawPath(path)
-        if label:
+        # First label above the line, second below: both stay readable when narrow.
+        for label, offset in zip(labels, (-22, 4), strict=False):
             font = getFont(12)
             painter.setFont(font)
             painter.setPen(QColor("#c8c8c8"))
-            area = QRectF(a.x() + 6, b.y() - 22, max(0.0, b.x() - a.x() - 12), 18)
+            area = QRectF(a.x() + 3, b.y() + offset, max(0.0, b.x() - a.x() - 6), 18)
             text = QFontMetrics(font).elidedText(
                 label, Qt.TextElideMode.ElideRight, int(area.width())
             )
@@ -205,7 +219,7 @@ class MeshMap(QWidget):
         if self._has_root:
             root = self._routers[0]
             root_box = self._place(1, middle)
-            self._draw_link(painter, internet, root_box, "", state[1], self._internet is True)
+            self._draw_link(painter, internet, root_box, (), state[1], self._internet is True)
             self._draw_router(painter, root_box, root, FIF.HOME)
         self._draw_box(painter, internet, FIF.GLOBE, "Internet", *state)
         for index, router in enumerate(others):
@@ -213,10 +227,11 @@ class MeshMap(QWidget):
             box = self._place(2, top + index * self._ROW)
             known = router_role(router) == "NODE"
             signal = measure(nested(router, "metrics.mesh_rssi", "metrics.rssi"), "dBm", 0)
-            parts = [part for part in (backhaul_text(router), signal) if part]
-            label = " · ".join(parts) if known else "Ligação não confirmada"
+            labels = tuple(part for part in (backhaul_text(router), signal) if part)
+            if not known:
+                labels = ("Ligação", "não confirmada")
             color = OK_COLOR if router.get("online") else ERROR_COLOR
-            self._draw_link(painter, root_box, box, label, color, known)
+            self._draw_link(painter, root_box, box, labels, color, known)
             self._draw_router(painter, box, router, FIF.WIFI)
 
     def _draw_router(
@@ -375,7 +390,7 @@ class RouterCard(SimpleCardWidget):
         if errors:
             parts.append("1 aviso" if len(errors) == 1 else f"{len(errors)} avisos")
         self.subtitle.setText(" · ".join(str(part) for part in parts if part))
-        self.subtitle.setToolTip("\n".join(str(error) for error in errors))
+        self.subtitle.setToolTip("<br>".join(escape(str(error)) for error in errors))
 
         self.cpu.set(canonical_cpu_load_percent(data))
         self.ram.set(canonical_ram_usage_percent(data))
@@ -394,6 +409,7 @@ class RouterCard(SimpleCardWidget):
                 box.setSpacing(2)
                 box.addWidget(CaptionLabel(label))
                 self._metric_labels[label] = StrongBodyLabel()
+                self._metric_labels[label].setTextFormat(Qt.TextFormat.PlainText)
                 box.addWidget(self._metric_labels[label])
                 self.metrics.addWidget(cell, index // 3, index % 3)
         for label, text in values.items():
